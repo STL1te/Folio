@@ -1,6 +1,7 @@
 import type { Dialog } from './Dialogs';
 import type { Target } from './edit/target';
 import { Diagnostic, EngineClient, Inspection, TreeNode } from './engine';
+import { showPanel } from './dock';
 import { BuildStatus, host, HostState, ProjectInfo, TreeFile, UpdateStatus } from './host';
 import { COMMANDS, keysFor, toAccelerator } from './keys';
 import { formatModel } from './lang/formatting';
@@ -8,6 +9,7 @@ import { languageFor, monaco } from './monaco';
 import { basename, dirname, extension, isUnder, join, relativeTo, stem } from './paths';
 import { loadSettings, saveSettings, Settings } from './settings';
 import { createStore } from './store';
+import { blankMachine } from './edit/fsm';
 
 export interface Reveal {
 	path: string;
@@ -66,6 +68,8 @@ export interface State {
 	/** The .rml on the canvas, as a host path. */
 	document: string | null;
 	documentOpen: boolean;
+	/** Set once the renderer has crashed: what it reported, and the document it was showing. */
+	engineCrash: { message: string; document: string | null } | null;
 	openFiles: string[];
 	activeFile: string | null;
 	dirty: Record<string, true>;
@@ -96,7 +100,7 @@ export interface State {
 	/** Which of the Folio checkout's own builds are behind its sources, and why. */
 	builds: BuildStatus;
 	/** A build the Terminal panel is asked to run in place of a shell. */
-	terminalBuild: keyof BuildStatus | null;
+	terminalBuild: keyof BuildStatus | 'studio' | null;
 	status: string;
 	/** Every status message shown this session, oldest first, so one that was replaced can still be read. */
 	messages: { time: number; text: string }[];
@@ -124,6 +128,7 @@ export const store = createStore<State>({
 	engineReady: false,
 	document: null,
 	documentOpen: false,
+	engineCrash: null,
 	openFiles: [],
 	activeFile: null,
 	dirty: {},
@@ -177,6 +182,9 @@ store.subscribe(() => {
 
 /** The scale the canvas is drawn at right now, which is what "fit" currently comes to. */
 export const canvasScale = { value: 1 };
+
+/** How many panels need the document's clock running while the canvas tab is hidden behind another. */
+export const clockWatchers = { value: 0 };
 export const MIN_ZOOM = 0.05;
 export const MAX_ZOOM = 8;
 
@@ -200,11 +208,11 @@ export const INSPECTED_PROPERTIES = [
 	'overflow-x', 'overflow-y', 'transform', 'filter', 'box-shadow', 'decorator', 'font-effect', 'transition',
 ];
 
-const TEXT_EXTENSIONS = new Set(['.rml', '.rcss', '.json', '.terms', '.md', '.txt']);
+const TEXT_EXTENSIONS = new Set(['.rml', '.rcss', '.fsm', '.json', '.terms', '.md', '.txt']);
 /** Files a tab shows a picture of, or a specimen of, rather than their text. */
 export const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.svg']);
 export const FONT_EXTENSIONS = new Set(['.ttf', '.otf']);
-const LISTED_EXTENSIONS = new Set(['.rml', '.rcss', '.json', '.terms', '.png', '.jpg', '.tga', '.svg', '.ttf', '.otf']);
+const LISTED_EXTENSIONS = new Set(['.rml', '.rcss', '.fsm', '.json', '.terms', '.png', '.jpg', '.tga', '.svg', '.ttf', '.otf']);
 /** Folio directories the renderer reads from: stylesheets and recipes, fonts, examples and the plugin's mocks. */
 const FOLIO_DIRECTORIES = ['rcss', 'fonts', 'examples', 'UI'];
 
@@ -263,8 +271,21 @@ async function mirror(hostDirectory: string, wasmDirectory: string): Promise<voi
 	if (!(await host.exists(hostDirectory))) return;
 
 	await engineBoot;
-	const files: { path: string; data: Uint8Array }[] = await host.readTree(hostDirectory);
-	for (const file of files) engine.writeFile(wasmDirectory + '/' + file.path, file.data);
+	const files: TreeFile[] = await host.readTree(hostDirectory);
+	// Read in batches of about this much, so a project with gigabytes under UI/ loads rather than failing in one reply.
+	const batchBytes = 32 * 1024 * 1024;
+	for (let start = 0; start < files.length;) {
+		let end = start;
+		let bytes = 0;
+		while (end < files.length && (end === start || bytes + files[end].size <= batchBytes)) bytes += files[end++].size;
+		const batch = files.slice(start, end);
+		const data: (Uint8Array | null)[] = await host.readTreeFiles(hostDirectory, batch.map((file) => file.path));
+		batch.forEach((file, index) => {
+			const contents = data[index];
+			if (contents) engine.writeFile(wasmDirectory + '/' + file.path, contents);
+		});
+		start = end;
+	}
 	mounts.push({ host: hostDirectory, wasm: wasmDirectory });
 	host.watch(hostDirectory);
 }
@@ -329,6 +350,15 @@ export function toggleUpdateCheck() {
 }
 
 async function bootEngine() {
+	engine.onCrash = (message) => {
+		const crashed = store.get().document;
+		// The document comes off the canvas, so the restart does not open straight back into the crash.
+		store.set({
+			engineCrash: { message, document: crashed }, document: null, documentOpen: false,
+			tree: null, selection: null, hover: null, inspection: null,
+			status: 'The renderer crashed' + (crashed ? ' on ' + basename(crashed) : '') + ': ' + message,
+		});
+	};
 	engine.acceptsKeys = () => store.get().mode === 'play' && document.activeElement === engine.canvas;
 	await engine.boot();
 	store.set({ engineReady: true });
@@ -708,23 +738,92 @@ function describeElement(id: string): string {
 	return node.tag + (firstClass ? '.' + firstClass : '');
 }
 
+/** The documents whose folio-machine names this file, by file name. */
+export async function documentsUsingMachine(machine: string): Promise<string[]> {
+	const name = basename(machine).toLowerCase();
+	const found: string[] = [];
+	for (const file of store.get().projectFiles) {
+		if (!/\.rml$/i.test(file)) continue;
+		const text = models.get(key(file))?.getValue() ?? new TextDecoder().decode((await host.readFile(file)) ?? new Uint8Array());
+		for (const attribute of text.matchAll(/\bfolio-machine\s*=\s*["']([^"']*)["']/g)) {
+			if (basename(attribute[1]).toLowerCase() === name) {
+				found.push(file);
+				break;
+			}
+		}
+	}
+	return found;
+}
+
+/** The stylesheets whose @spritesheet takes its image from this file, by file name. */
+async function spritesheetsUsing(image: string): Promise<string[]> {
+	const name = basename(image).toLowerCase();
+	const found: string[] = [];
+	for (const file of store.get().projectFiles) {
+		if (!/\.(rcss|rml)$/i.test(file)) continue;
+		const text = models.get(key(file))?.getValue() ?? new TextDecoder().decode((await host.readFile(file)) ?? new Uint8Array());
+		for (const sheet of text.matchAll(/@spritesheet[^{]*\{([^}]*)\}/g)) {
+			const src = /\bsrc\s*:\s*([^;]+);/.exec(sheet[1])?.[1].trim() ?? '';
+			if (basename(src.replace(/["']/g, '')).toLowerCase() === name) found.push(file);
+		}
+	}
+	return found;
+}
+
+/** Shrinks an image the renderer found far larger than the document draws it, in place, after asking. */
+export async function resizeImage(entry: Diagnostic) {
+	const data = entry.data ?? {};
+	const path = resolveSourcePath(String(data.path ?? ''));
+	const width = Number(data.suggestedWidth);
+	const height = Number(data.suggestedHeight);
+	if (!path || !(width > 0) || !(height > 0)) return;
+
+	const sheets = await spritesheetsUsing(path);
+	if (sheets.length) {
+		await ask(
+			basename(path) + ' is a sprite sheet',
+			`${sheets.map(basename).join(', ')} cut${sheets.length === 1 ? 's' : ''} sprites from it by pixel position, so a smaller image would put them in the wrong place. Rebuild the sheet with smaller sprites instead.`,
+			['OK'],
+		);
+		return;
+	}
+
+	const before = `${data.width}x${data.height}`;
+	const choice = await ask(
+		`Resize ${basename(path)} to ${width}x${height}?`,
+		`It is ${before} and is replaced on disk, which cannot be undone. Keep a copy first if you need the original.`,
+		['Cancel', 'Resize'],
+		'Resize',
+	);
+	if (choice !== 'Resize') return;
+
+	const png = await host.readFile(path);
+	if (!png) {
+		await ask('Nothing was resized', `${path} could not be read.`, ['OK']);
+		return;
+	}
+	const image = await decodePng(png);
+	const result = new OffscreenCanvas(width, height);
+	result.getContext('2d')!.drawImage(halveTo(image, width, height), 0, 0, width, height);
+	const blob = await result.convertToBlob({ type: 'image/png' });
+	await host.writeFile(path, new Uint8Array(await blob.arrayBuffer()));
+	setStatus(`Resized ${basename(path)} from ${before} to ${width}x${height}`);
+}
+
 /** Asks how to bake an element, then bakes it. */
 export function askBake(id: string) {
 	if (engine.isOpen) store.set({ dialog: { kind: 'bake', id, name: describeElement(id) } });
 }
 
+function decodePng(png: Uint8Array): Promise<ImageBitmap> {
+	return createImageBitmap(new Blob([png.slice()], { type: 'image/png' }), { colorSpaceConversion: 'none', premultiplyAlpha: 'premultiply' });
+}
+
 /**
- * Brings a bake to its size and puts it over its background.
- *
  * Halves the image until it reaches the size asked for: each halving averages four pixels into one,
- * so every sample drawn counts, which one large step down does not. The background goes under last,
- * so the averaging is of the element's own edge and not of the edge against a colour.
+ * so every sample drawn counts, which one large step down does not.
  */
-async function finishBake(png: Uint8Array, factor: number, background: string | null): Promise<Uint8Array> {
-	if (factor <= 1 && !background) return png;
-	const image = await createImageBitmap(new Blob([png.slice()], { type: 'image/png' }), { colorSpaceConversion: 'none', premultiplyAlpha: 'premultiply' });
-	const width = Math.max(1, Math.round(image.width / factor));
-	const height = Math.max(1, Math.round(image.height / factor));
+function halveTo(image: ImageBitmap, width: number, height: number): CanvasImageSource {
 	let source: CanvasImageSource = image;
 	let current = { width: image.width, height: image.height };
 	while (current.width > width || current.height > height) {
@@ -737,6 +836,19 @@ async function finishBake(png: Uint8Array, factor: number, background: string | 
 		source = canvas;
 		current = next;
 	}
+	return source;
+}
+
+/**
+ * Brings a bake to its size and puts it over its background. The background goes under last, so the
+ * averaging is of the element's own edge and not of the edge against a colour.
+ */
+async function finishBake(png: Uint8Array, factor: number, background: string | null): Promise<Uint8Array> {
+	if (factor <= 1 && !background) return png;
+	const image = await decodePng(png);
+	const width = Math.max(1, Math.round(image.width / factor));
+	const height = Math.max(1, Math.round(image.height / factor));
+	const source = halveTo(image, width, height);
 
 	const result = new OffscreenCanvas(width, height);
 	const context = result.getContext('2d')!;
@@ -787,6 +899,100 @@ export async function bakeElement(id: string, chosen?: string, samples = 1, back
 		const problem = await host.openSaved(target, choice === 'Open Image' ? 'open' : 'reveal');
 		if (problem) setStatus('Could not open ' + basename(target) + ': ' + problem);
 	}
+}
+
+export interface ExportOptions {
+	format: 'png' | 'mp4' | 'gif';
+	fps: number;
+	seconds: number;
+	samples: number;
+	background: string | null;
+}
+
+/** Where a running export has got to, read by its progress dialog. */
+export const exportProgress = createStore({ running: false, frame: 0, frames: 0, encoding: false, cancelled: false });
+
+export function askExportAnimation() {
+	if (engine.isOpen) store.set({ dialog: { kind: 'export' } });
+}
+
+export function cancelExport() {
+	if (exportProgress.get().running) exportProgress.set({ cancelled: true });
+}
+
+/** The most samples a document this size can be drawn with, held under the renderer's pixel limit. */
+export function maxExportSamples(): number {
+	const { width, height } = store.get();
+	return Math.max(1, Math.floor(Math.sqrt(MAX_RENDER_PIXELS / (width * height))));
+}
+
+/**
+ * Draws the document from its first frame on the timeline's clock and writes each frame: as numbered
+ * PNGs into a folder, or through ffmpeg into a video or GIF. `target` skips asking where.
+ */
+export async function exportAnimation(options: ExportOptions, target?: string) {
+	const { project, document } = store.get();
+	if (!project || !document || !engine.isOpen || exportProgress.get().running) return;
+	const name = stem(document);
+	const video = options.format !== 'png';
+
+	if (!target) {
+		const picked = video
+			? await host.pickSavePath('Export Animation', join(project.root, 'Saved', 'Folio', name + '.' + options.format), options.format)
+			: await host.pickFolder('Export frames into', join(project.root, 'Saved', 'Folio', name));
+		if (!picked) return;
+		target = picked;
+	}
+	const folder = video ? await host.framesFolder() : target;
+	const frameName = (index: number) => video ? `frame_${String(index).padStart(5, '0')}.png` : `${name}_${String(index).padStart(4, '0')}.png`;
+	if (!video && await host.exists(join(folder, frameName(0)))) {
+		if (await ask('Frames exist already', `${frameName(0)} and the frames after it in ${basename(folder)}/ will be replaced.`, ['Cancel', 'Replace']) !== 'Replace') return;
+	}
+
+	const frames = Math.max(1, Math.round(options.seconds * options.fps));
+	// A video has no alpha, and transparent pixels would come out as whatever colour they carry.
+	const background = options.background ?? (video ? '#000000' : null);
+	const hadTimeline = store.get().timeline !== null;
+	exportProgress.set({ running: true, frame: 0, frames, encoding: false, cancelled: false });
+	store.set({ dialog: { kind: 'exporting' }, timeline: { time: 0, playing: false } });
+	engine.setRenderScale(Math.min(options.samples, maxExportSamples()));
+	reopen();
+
+	let error = '';
+	let time = 0;
+	for (let frame = 0; frame < frames && !exportProgress.get().cancelled; frame++) {
+		const next = frame / options.fps;
+		for (let step = time + TIMELINE_STEP; step < next; step += TIMELINE_STEP) engine.step(timelineBase + step);
+		time = next;
+		store.set({ timeline: { time, playing: false } });
+		engine.frame(timelineBase + time);
+		const shot = engine.screenshot();
+		if (!shot) {
+			error = 'The renderer did not give back frame ' + frame + '. Problems may say why.';
+			break;
+		}
+		await host.writeFile(join(folder, frameName(frame)), await finishBake(shot, options.samples, background));
+		exportProgress.set({ frame: frame + 1 });
+	}
+
+	const cancelled = exportProgress.get().cancelled;
+	if (video && !error && !cancelled) {
+		exportProgress.set({ encoding: true });
+		error = await host.encodeFrames(folder, options.fps, target, options.format as 'mp4' | 'gif');
+	}
+	exportProgress.set({ running: false });
+	engine.setRenderScale(store.get().renderScale);
+	store.set({ dialog: null, timeline: hadTimeline ? { time: 0, playing: false } : null });
+	reopen();
+
+	const where = isUnder(project.root, target) ? relativeTo(project.root, target) : target;
+	if (cancelled) return setStatus('Export cancelled');
+	if (error) return void await ask('The animation was not exported', error, ['OK']);
+	const summary = video ? `Exported ${frames} frames to ${where}` : `Exported ${frames} frames into ${where}/`;
+	setStatus(summary);
+	const choice = await ask(summary, `${options.seconds} s at ${options.fps} fps, ${store.get().width} × ${store.get().height}.`, video ? ['Open', 'Show in Folder', 'OK'] : ['Show in Folder', 'OK'], 'OK');
+	if (choice === 'Open' || (choice === 'Show in Folder' && video)) host.openSaved(target, choice === 'Open' ? 'open' : 'reveal');
+	else if (choice === 'Show in Folder') host.reveal(join(target, frameName(0)));
 }
 
 /** The documents directly in a folder, not in the folders under it. */
@@ -1013,6 +1219,26 @@ export async function writeText(path: string, text: string) {
 	model.pushStackElement();
 }
 
+/**
+ * Replaces a file's text with an edited copy, as one edit covering only what changed, so undo, the
+ * cursor in Code and the dirty mark behave as they do for typing. What the graph and Timeline write through.
+ */
+export async function replaceText(path: string, next: string) {
+	const model = await getModel(path);
+	if (!model) return;
+	const current = model.getValue();
+	if (current === next) return;
+	let start = 0;
+	while (start < current.length && start < next.length && current[start] === next[start]) start += 1;
+	let end = 0;
+	while (end < current.length - start && end < next.length - start && current[current.length - 1 - end] === next[next.length - 1 - end]) end += 1;
+	const from = model.getPositionAt(start);
+	const to = model.getPositionAt(current.length - end);
+	model.pushStackElement();
+	model.pushEditOperations(null, [{ range: new monaco.Range(from.lineNumber, from.column, to.lineNumber, to.column), text: next.slice(start, next.length - end) }], () => null);
+	model.pushStackElement();
+}
+
 export function peekModel(path: string): monaco.editor.ITextModel | null {
 	return models.get(key(path)) ?? null;
 }
@@ -1071,10 +1297,10 @@ export function closeFiles(paths: string[]) {
 }
 
 /** Moves a file to the trash, and closes whatever was showing it. */
-export async function deleteFile(path: string): Promise<boolean> {
+export async function deleteFile(path: string, detail = 'It is moved to the trash.'): Promise<boolean> {
 	const { project } = store.get();
 	if (!project) return false;
-	if (await ask('Delete ' + basename(path) + '?', 'It is moved to the trash.', ['Cancel', 'Delete'], 'Delete') !== 'Delete') return false;
+	if (await ask('Delete ' + basename(path) + '?', detail, ['Cancel', 'Delete'], 'Delete') !== 'Delete') return false;
 	if (!(await host.trash(path))) return false;
 
 	forgetFile(path);
@@ -1133,22 +1359,40 @@ export function revertAll() {
 	return revertFiles(Object.keys(store.get().dirty));
 }
 
+/** Loads Studio again with the same project and tabs, which is the only way back from a renderer crash. */
+export async function restart() {
+	await saveAll();
+	location.reload();
+}
+
 export async function saveAll() {
 	for (const path of Object.keys(store.get().dirty)) await save(path);
 }
 
+/** Asks what to do with unsaved changes before Studio goes away. False when the person backs out. */
+async function settleUnsaved(): Promise<boolean> {
+	const unsaved = Object.keys(store.get().dirty);
+	if (!unsaved.length) return true;
+	const names = unsaved.length === 1 ? basename(unsaved[0]) : unsaved.length + ' files';
+	const answer = await ask('Save changes to ' + names + '?', 'They are lost if you exit without saving.', ['Cancel', "Don't Save", 'Save'], 'Save');
+	if (answer === 'Save') {
+		await saveAll();
+		return Object.keys(store.get().dirty).length === 0;
+	}
+	return answer === "Don't Save";
+}
+
+/** Builds Studio from its checkout in the Terminal panel, which starts it again when the build succeeds. */
+export async function rebuildAndRestart() {
+	if (store.get().terminalBuild !== null) return setStatus('A build is already running');
+	if (!(await settleUnsaved())) return;
+	showPanel('terminal');
+	store.set({ terminalBuild: 'studio' });
+}
+
 /** Closes Studio, asking first when there are unsaved changes. */
 export async function quit() {
-	const unsaved = Object.keys(store.get().dirty);
-	if (unsaved.length) {
-		const names = unsaved.length === 1 ? basename(unsaved[0]) : unsaved.length + ' files';
-		const answer = await ask('Save changes to ' + names + '?', 'They are lost if you exit without saving.', ['Cancel', "Don't Save", 'Save'], 'Save');
-		if (answer === 'Save') {
-			await saveAll();
-			if (Object.keys(store.get().dirty).length) return;
-		}
-		else if (answer !== "Don't Save") return;
-	}
+	if (!(await settleUnsaved())) return;
 	host.quit(0);
 }
 
@@ -1236,9 +1480,9 @@ const BLANK_DOCUMENT = `<rml>
 `;
 
 /** Creates an empty document or stylesheet in a directory of the project, and opens it. */
-export async function createFile(directory: string, name: string, kind: '.rml' | '.rcss'): Promise<string | null> {
+export async function createFile(directory: string, name: string, kind: '.rml' | '.rcss' | '.fsm'): Promise<string | null> {
 	const { project } = store.get();
-	const bare = name.trim().replace(/\.(rml|rcss)$/i, '');
+	const bare = name.trim().replace(/\.(rml|rcss|fsm)$/i, '');
 	if (!project || !bare) return null;
 
 	const target = join(directory, bare + kind);
@@ -1246,7 +1490,7 @@ export async function createFile(directory: string, name: string, kind: '.rml' |
 		setStatus(basename(target) + ' already exists');
 		return null;
 	}
-	await host.writeFile(target, kind === '.rml' ? BLANK_DOCUMENT.replace('TITLE', basename(bare)) : '');
+	await host.writeFile(target, kind === '.rml' ? BLANK_DOCUMENT.replace('TITLE', basename(bare)) : kind === '.fsm' ? blankMachine() : '');
 
 	// The watcher would deliver this too, but not before the file is opened below.
 	await onFilesChanged([target]);

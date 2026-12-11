@@ -9,6 +9,7 @@
 
 #include "FolioCore/FolioTrace.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include <RmlUi/Core/Log.h>
@@ -311,6 +312,159 @@ namespace Folio
 			bCacheDirty = true;
 		}
 		return Box;
+	}
+
+	void FFolioFontFace::PrepareGlyphs(const std::vector<unsigned int>& GlyphIndices)
+	{
+		// Below this the threads cost more than they save.
+		constexpr std::size_t MinGlyphs = 4;
+
+		if (!bCacheLoaded)
+		{
+			LoadCache();
+		}
+		if (Face == nullptr || GlyphIndices.size() < MinGlyphs)
+		{
+			return;
+		}
+
+		std::vector<unsigned int> Missing;
+		for (const unsigned int GlyphIndex : GlyphIndices)
+		{
+			if (Glyphs.find(GlyphIndex) == Glyphs.end() && std::find(Missing.begin(), Missing.end(), GlyphIndex) == Missing.end())
+			{
+				Missing.push_back(GlyphIndex);
+			}
+		}
+		if (Missing.size() < MinGlyphs)
+		{
+			return;
+		}
+
+		FOLIO_TRACE_SCOPE("Folio/PrepareGlyphs");
+
+		struct FJob
+		{
+			FCachedGlyph Generated;
+			void* Shape = nullptr;
+			FMsdfGlyphBitmap Bitmap;
+			bool bGenerated = false;
+		};
+		std::vector<FJob> Jobs(Missing.size());
+		for (std::size_t Index = 0; Index < Missing.size(); ++Index)
+		{
+			FJob& Job = Jobs[Index];
+			Job.Generated.GlyphIndex = Missing[Index];
+			GetGlyphAdvanceEm(Face, Missing[Index], Job.Generated.AdvanceEm);
+			Job.Shape = LoadGlyphShape(Face, Missing[Index]);
+		}
+
+		const FMsdfAtlasParams& Params = Atlas.GetAtlas().GetParams();
+		const double UnitsPerEm = double(Face->units_per_EM);
+		const auto Generate = [&Jobs, &Params, UnitsPerEm](const int Index)
+		{
+			FJob& Job = Jobs[std::size_t(Index)];
+			if (Job.Shape != nullptr)
+			{
+				Job.bGenerated = GenerateShapeMsdf(Job.Shape, UnitsPerEm, Params, Job.Bitmap);
+			}
+		};
+		if (IFolioHost* Host = GetHost())
+		{
+			Host->ParallelFor(int(Jobs.size()), Generate);
+		}
+		else
+		{
+			for (int Index = 0; Index < int(Jobs.size()); ++Index)
+			{
+				Generate(Index);
+			}
+		}
+
+		// Packed in the order asked for, as GetOrAppendGlyph would have, so the atlas comes out the same.
+		for (FJob& Job : Jobs)
+		{
+			FreeGlyphShape(Job.Shape);
+			if (!Job.bGenerated)
+			{
+				continue;
+			}
+
+			FCachedGlyph& Generated = Job.Generated;
+			Generated.PlaneLeft = Job.Bitmap.PlaneLeft;
+			Generated.PlaneBottom = Job.Bitmap.PlaneBottom;
+			Generated.PlaneRight = Job.Bitmap.PlaneRight;
+			Generated.PlaneTop = Job.Bitmap.PlaneTop;
+			Generated.Width = Job.Bitmap.Width;
+			Generated.Height = Job.Bitmap.Height;
+			Generated.bEmpty = Job.Bitmap.bEmpty;
+			Generated.Rgba = std::move(Job.Bitmap.Rgba);
+
+			if (Insert(Generated) != nullptr)
+			{
+				++CacheMisses;
+				FOLIO_TRACE_COUNTER_ADD("Folio/GlyphsGenerated", 1);
+				CacheGlyphs.push_back(std::move(Generated));
+				bCacheDirty = true;
+			}
+		}
+	}
+
+	const FRasterGlyph* FFolioFontFace::GetOrRasterGlyph(const unsigned int GlyphIndex, const int PixelSize,
+		FMsdfAtlas& CoverageAtlas)
+	{
+		const std::uint64_t Key = (std::uint64_t(std::uint32_t(PixelSize)) << 32) | GlyphIndex;
+		if (const auto Found = RasterGlyphs.find(Key); Found != RasterGlyphs.end())
+		{
+			return &Found->second;
+		}
+
+		FOLIO_TRACE_SCOPE("Folio/RasterGlyph");
+
+		if (Face == nullptr || PixelSize <= 0)
+		{
+			return nullptr;
+		}
+
+		if (RasterSize != PixelSize)
+		{
+			if (FT_Set_Pixel_Sizes(Face, 0, FT_UInt(PixelSize)) != 0)
+			{
+				return nullptr;
+			}
+			RasterSize = PixelSize;
+		}
+
+		// Forced through the autohinter so every face hints the same way whatever bytecode it
+		// carries, and in light mode, which moves outlines vertically only.
+		if (FT_Load_Glyph(Face, GlyphIndex, FT_LOAD_TARGET_LIGHT | FT_LOAD_FORCE_AUTOHINT) != 0
+			|| FT_Render_Glyph(Face->glyph, FT_RENDER_MODE_NORMAL) != 0)
+		{
+			return nullptr;
+		}
+
+		const FT_GlyphSlot Slot = Face->glyph;
+		const FT_Bitmap& Bitmap = Slot->bitmap;
+
+		FRasterGlyph Glyph;
+		Glyph.Left = Slot->bitmap_left;
+		Glyph.Top = Slot->bitmap_top;
+		Glyph.Width = int(Bitmap.width);
+		Glyph.Height = int(Bitmap.rows);
+		Glyph.bEmpty = Glyph.Width == 0 || Glyph.Height == 0 || Bitmap.pixel_mode != FT_PIXEL_MODE_GRAY;
+
+		if (!Glyph.bEmpty)
+		{
+			int Page = 0;
+			if (!CoverageAtlas.AddCoverage(Bitmap.buffer, Glyph.Width, Glyph.Height, Bitmap.pitch, Page, Glyph.AtlasX, Glyph.AtlasY))
+			{
+				return nullptr;
+			}
+			Glyph.Page = std::uint16_t(Page);
+		}
+
+		FOLIO_TRACE_COUNTER_ADD("Folio/GlyphsRasterized", 1);
+		return &RasterGlyphs.emplace(Key, Glyph).first->second;
 	}
 
 	float FFolioFontFace::GetKerningEm(unsigned int LeftGlyph, unsigned int RightGlyph) const

@@ -1,5 +1,104 @@
 # Changelog
 
+## 2.2.0
+* A world document can run its update on a worker thread with **Update Thread** set to **Worker**. What it shows is then a frame behind the game. See [world document settings](docs/world_document_settings.md)
+* `box-shadow`, `filter` and `mask-image` work on world documents in **After Tonemap** and **In Scene**. Only `backdrop-filter` still needs **Surface**
+* Folio Studio exports the timeline to an MP4, a GIF or numbered PNGs with **File > Export Animation**. See [Studio reference](docs/studio_reference.md#export-animation)
+* Large documents are faster. Opening 50,000 elements with an `:nth-child` rule takes 155 ms instead of 458 ms, and changing one row in 7,000 takes 10 ms instead of 118 ms
+* Glyphs are generated on every core, so text that needs 1,258 new glyphs appears in 0.25 s instead of 4 s
+* Many gradients changing size together no longer re-bake every frame
+* `ScrollElement` scrolls a document that has stopped animating
+* Folio Studio opens a project whose `UI/` folder is larger than a gigabyte
+
+## 2.1.0
+* Furigana, pinyin and other readings with `<ruby>` and `<rt>`, and `{ruby:}` in a `<text>`. See [text and fonts](docs/text_and_fonts.md#furigana-and-other-ruby)
+* A screen reader reads a `<text>` as one line, however many styles it is built from
+* A new logo and plugin icon, drawn by Folio from `Resources/Logo/UI/logo.rml`
+* Folio Studio's desktop and Start menu shortcuts show a changed icon after **File > Create Shortcuts**
+
+## 2.0.0
+* Prebuilt downloads for Windows: Folio for Unreal 5.8 and Folio Studio, on the releases page. See [download](docs/download.md)
+* A screen that changes every frame costs about the same as its UMG twin, and an idle one less. Each document reaches Slate as one element drawn on the render thread. See [benchmarks](docs/benchmarks.md)
+* **Folio 2.0 changes how some existing screens look.** Read [Upgrading from 1.x](docs/upgrading_2.md) before you upgrade, and rebuild the RmlUi libraries with `./scripts/build_ue_libs.sh`
+* Right-to-left and mixed-direction text, with the `direction` property, the `dir` attribute and `text-align: start` and `end`. Text fields move the caret and select in visual order. See [text and fonts](docs/text_and_fonts.md)
+* Small text is drawn from hinted bitmaps, so 12 to 14dp body text is sharper. `folio.Font.HintBelow` sets the size, and `text-rendering: geometricPrecision` keeps one element on distance fields
+* Words that cross a script or an element boundary are shaped together, so an Arabic word split by a `<b>` stays joined
+* State machines: name an element's states in a `.fsm` file or a `<machine>` element, drive them with `folio-fire`, `folio-set` and bound inputs, and animate each state in the stylesheet. Studio has a graph editor for them. See [state machines](docs/state_machines.md)
+* `spring()` timing for transitions and animations. A spring keeps its speed when its target changes mid-flight. See [animation](docs/animation.md)
+* `animation-stagger` delays each sibling's animation by its index, and `exit-animation` plays before an element is hidden or removed. **Hide Document** on the widget plays a screen's exits before it goes
+* Studio's State Machine panel has **Delete**, which moves the machine's file to the trash and names the documents still using it
+* **File > Rebuild and Restart** also rebuilds Folio's Unreal libraries when their patches changed, and a changed patch no longer needs a `--clean` build
+* Studio's Timeline edits keyframes, delays, durations and easings, and writes them back to the stylesheet
+* Grid: `grid-template-areas`, `grid-area`, named lines and `grid-auto-flow: dense`. `1fr` tracks grow to fit their content; `minmax(0, 1fr)` gives equal tracks. See [layout](docs/layout.md)
+* Grid: the `grid-template` and `grid` shorthands, the `grid-row-start` and other `-start` and `-end` longhands, `repeat(auto-fill, ...)`, `repeat(auto-fit, ...)` and `fit-content()`. An item placed before the first line adds tracks there. See [layout](docs/layout.md)
+* Paths take gradients: `path-fill` and the new `path-stroke` accept `linear-`, `radial-` and `conic-gradient`. A translucent stroke is drawn once, so it no longer darkens where it crosses itself. See [paths](docs/path.md)
+* Rotated, skewed and scaled boxes antialias their edges across one screen pixel
+* In the engine, an outer `box-shadow` no longer paints over its own element, a rounded clip under a `transform` follows the curve, and inset shadows draw correctly in both renderers
+* `uipreview` and Studio draw with Slate's colour pipeline, so the preview's colours match the engine. `compare_renderers.sh --images` compares screenshots from both, and `folio.Screen.Shot` captures a document in the engine
+* A list inside a list row binds from C++ and Blueprint view models. See [data binding](docs/data_binding.md)
+* Enter, Space and a gamepad's confirm button press on the way down and click on the way up, so hold interactions work with a pad
+* Directional navigation enters a scroll container from outside and scrolls the focused child into view
+* PlayStation prompts draw cross, circle, square and triangle marks
+* The high-contrast theme reaches 7:1 on every component
+* Reduced motion stops every animation and transition, including ones on more specific selectors
+* Mock data written back by a binding keeps its JSON type
+* `SetHighContrast`, `SetScreenEffects` and `SetTheme` do nothing when the value hasn't changed
+* Announcements are queued and spaced, so two close together both reach a screen reader. `folio-announce` also reaches platform readers
+* Speech for the game's own screen reader on macOS (AVSpeechSynthesizer) and Linux (speech-dispatcher). Neither has been run on those platforms yet
+* `folio-intended-clip` on a box tells `--a11y` that it shows part of something larger on purpose, so `W-A11Y-CLIPPED` skips it. The compass recipe uses it, and its text is 12dp
+* `uipreview --flash-check` judges flashes by area, as WCAG defines them, and names the region and time
+* Recipe class names start with the recipe's file name, and `check_recipes.sh` fails a recipe whose classes could collide with the library
+* [Other engines](docs/other_engines.md): an unsupported starting point for hosting Folio's core outside Unreal, with Godot as the worked example
+* Buttons, panels, modals and menu items in the default theme are larger and lit from above, with a pressed state and a clearer disabled state. Class names are unchanged. A recipe that wants a flat `.btn` sets `decorator: none`
+* The main menu, pause, confirm, bindings, dialogue, subtitles, nameplate, compass, skill tree and reference recipes are rebuilt for 1080p from a sofa. Dialogue gains replies, the nameplate gains health states, and the skill tree gains icons (an optional `Icon` field per skill)
+* Studio's Library groups recipes by genre, and the Docs panel groups tutorials the same way
+* 27 recipes with a tutorial each, by genre. Shooters: a crosshair with a settings screen and share codes, a weapon wheel, a kill feed. RPG and MMO: an action bar, buffs, a quest tracker, an item card, party frames, a character creator. Action and arcade: a style rank, a score and combo counter, a boss health bar, a results screen. Strategy and racing: a minimap, a resource bar, a build menu, unit selection, a speedometer, a race HUD. Survival: vitals and crafting. Menus: settings, save slots, a shop, toasts, an interaction prompt. See [docs/README.md](docs/README.md#tutorials)
+* The docs site groups tutorials by genre, and a Gallery page shows what each one builds
+* `.panel` draws a 1dp border and a dark shadow. It drew a 20dp border and a red shadow
+* Tutorial code that set `DocumentPath` from a `TEXT()` literal did not compile. It now wraps it in `FString`
+* Folio's gamepad input pre-processor registers in a standalone or packaged game too. There the module loads before Slate starts, and the pre-processor was skipped.
+* A text outline, glow or shadow now fades with the element's `opacity`. Before, it stayed at full strength after the text had faded out
+* A Folio widget can update on a worker thread while the world ticks, so what it shows is one frame behind the game. Set **Update Thread** per widget, or **Update Off Game Thread** in the project settings for the rest. Off by default. See [docs/performance_profiling.md](docs/performance_profiling.md#update-screens-off-the-game-thread)
+* A `damage_numbers.rml` recipe and a tutorial for floating damage numbers that pop out of a hit, rise and fade. Crits are larger, and heals, damage taken and misses each have their own look. See [docs/tutorials/damage_numbers.md](docs/tutorials/damage_numbers.md)
+* The nameplate recipe no longer logs "Could not animate background-color" when a bar turns critical. The pulse now fades a lighter layer over the fill, so the fill's colour transition still plays
+* `uipreview --filmstrip-data` writes values into data models before each frame of a filmstrip, and can turn themes and the text scale on and off, so a capture can follow game data over time. `--filmstrip-start` runs frames before the first one written, so a long capture can be made in parts. See [testing a document](docs/testing_a_document.md)
+* Right-aligned text with `text-overflow: ellipsis` is no longer cut when it fits, so a count like "x2" in a list cell shows in full instead of "x…"
+* An element shown in the same update another is hidden is laid out at its new size, so a path that `data-if` shows in an existing list row is drawn
+
+## 1.23.0
+* `reveal-scramble` makes each character of a `<text>` show a few random characters before the real one, like a line being decoded. See [docs/rich_text.md](docs/rich_text.md#scramble)
+* A `<text>` line can be bound to a data model with `data-attr-folio-markup`. In a `data-for` list, `folio-reveal-key` stops rows that move up when an entry is removed from typing their lines again. See [docs/rich_text.md](docs/rich_text.md#binding-it-to-a-data-model)
+* A tutorial puts a web page on a computer in the level, with bookmarks and a title bar. See [docs/tutorials/web_terminal.md](docs/tutorials/web_terminal.md)
+
+## 1.22.0
+* A loading screen can show changing values from the game during a load. `SFolioMirror` calls `OnTick` before each frame it draws, and with `TickDataModels` the document reads its bound models on that thread too. See [docs/tutorials/loading_screen.md](docs/tutorials/loading_screen.md#4-feed-it-data-during-the-load-optional)
+
+## 1.21.0
+* `<web>` shows a live web page in a document, on screen or on a world surface. Players can use it with a mouse, keyboard or gamepad, and right-clicking shows a menu. A page's `alert`, `confirm` and `prompt` appear as Folio dialogs. Your game needs to depend on the `WebBrowser` module. See [docs/web.md](docs/web.md)
+
+## 1.20.0
+* A loading screen can keep animating while a map loads. `SFolioMirror` gives a document to Unreal's movie player, which draws it on a thread of its own while the game thread is blocked. This does not work in Play In Editor, where the movie player is off. See [docs/tutorials/loading_screen.md](docs/tutorials/loading_screen.md)
+* Markup can read the members of a bound struct property by name, such as `{{ Slider.Value }}`
+* In Play In Editor, an input prompt for Escape shows Shift+Esc, because Escape stops the session there
+* A stick or trigger the game has claimed no longer also moves focus in the document
+
+## 1.19.0
+* Fixed Folio Studio freezing each time you stop typing when a document draws large images: an edit no longer decodes every image again
+* `uipreview` and Studio's **Problems** warn with `W-PERF-OVERSIZEDIMAGE` when a PNG is far larger than the document ever draws it, and name the size that is enough. **Resize...** on the row in **Problems** shrinks the file in place. See [docs/performance_profiling.md](docs/performance_profiling.md)
+
+## 1.18.1
+* Fixed MSVC warning C4996 (`sscanf`) when building FolioCore
+
+## 1.18.0
+* Compass recipe, `rcss/recipes/compass.rml`: a heading strip that wraps past north, with objective pips and a heading readout
+* Studio opens the project you last had open, rather than the project its own checkout sits in
+
+## 1.17.0
+* Fixed a crash when a document using `display: grid` is opened a second time. In Studio it turned the canvas black and stopped every panel updating
+* When Studio's renderer crashes, a bar over the canvas says which document it was on, with **Copy Details** for a bug report and **Restart**
+* **File > Rebuild and Restart** builds Studio from its checkout and starts it again, for after a `git pull`
+* Sliders are documented in [docs/form_controls.md](docs/form_controls.md#sliders)
+
 ## 1.16.0
 * Studio has its own colour picker in **Properties** and for the canvas and bake backgrounds: a saturation square and hue strip, HSV, RGB or HSL sliders with alpha, hex with copy and paste, an eyedropper, and swatches of recent picks, the document's colours and shades. The canvas updates while you drag; the document is written once when the picker closes, so one undo takes back a whole pick
 * **Ctrl+Q** (**File > Exit**) closes Studio, and asks to save first when there are unsaved changes

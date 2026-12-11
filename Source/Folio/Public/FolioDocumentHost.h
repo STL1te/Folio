@@ -1,9 +1,13 @@
 #pragma once
 
 #include "FolioCore/FolioBehaviours.h"
+#include "FolioCore/FolioMachine.h"
 #include "FolioInputState.h"
+#include "FolioRawInput.h"
 
 #include "CoreMinimal.h"
+
+#include <atomic>
 
 namespace Rml
 {
@@ -91,6 +95,7 @@ public:
 	 * A theme in RmlUi is per-context and matched by `@media (theme: name)`, which is the only way a
 	 * stylesheet can carry two looks at once: RCSS has no custom properties, so a theme cannot be a
 	 * swapped value. A game sets one and every document answers, including documents not loaded yet.
+	 * Setting a theme to the state it is already in does nothing.
 	 */
 	static void SetTheme(FName Theme, bool bActive);
 	static bool IsThemeActive(FName Theme);
@@ -105,10 +110,18 @@ public:
 	 */
 	static const TArray<FFolioDocumentHost*>& GetLiveHosts();
 
+	/** The host whose context this is, or null. How an element reaches the document it sits in. */
+	static FFolioDocumentHost* FindHost(const Rml::Context* InContext);
+
 	/** True while a text field has focus, so letters are text rather than directions. */
 	bool IsTakingText() const;
 
-	/** Says the document changed. The reason is what folio.Invalidation.Trace prints. */
+	/**
+	 * Says the document changed. The reason is what folio.Invalidation.Trace prints.
+	 *
+	 * Safe from any thread and takes no lock, so it never waits on a worker update. A mark made while one
+	 * runs is kept for the next.
+	 */
 	void MarkDirty(const TCHAR* Reason);
 
 	/**
@@ -123,6 +136,20 @@ public:
 	bool Update(float DeltaSeconds, float DpRatio, float RenderScale);
 
 	/**
+	 * Asks for Update to run on the worker before Slate next ticks. See Folio::Async.
+	 *
+	 * Deltas from frames the worker has not run yet add up, so a skipped frame still counts down
+	 * RmlUi's requested delay.
+	 */
+	void RequestUpdate(float DeltaSeconds, float DpRatio, float RenderScale);
+
+	/** Runs the requested update, if there is one. Called by the worker with Folio::RmlLock held. */
+	void RunRequestedUpdate();
+
+	/** Whether a requested update has run and changed the document since the last call. */
+	bool TakeRequestedUpdate();
+
+	/**
 	 * Whether the document has been laid out at least once.
 	 *
 	 * A document that has loaded but never updated has no computed styles, and RmlUi's defaults are
@@ -131,6 +158,12 @@ public:
 	 * before it has been dressed.
 	 */
 	bool IsLaidOut() const { return bLaidOut; }
+
+	/**
+	 * Counts the updates that ran. A paint recorded at one revision is the picture until the next, which is
+	 * what lets an unchanged document hand its last paint to Slate again instead of drawing it.
+	 */
+	uint64 GetRenderRevision() const { return RenderRevision.load(std::memory_order_acquire); }
 
 	/** Polled sources are read here even when the update is skipped, so one still reports a change. */
 	void TickDataModels();
@@ -150,7 +183,43 @@ public:
 	/** Called when the document is marked dirty, so an owner can invalidate its own cached output. */
 	TFunction<void()> OnDirty;
 
+	/**
+	 * Sets an input on one of the document's state machines, named by its element's id (or the machine
+	 * file's name when the element has none). The value is text, as a `folio-input-*` attribute is:
+	 * `true`, `0.5`, or an enum's value. False when there is no such machine or input.
+	 */
+	bool SetMachineInput(const FString& Machine, const FString& Input, const FString& Value);
+
+	/** Fires a trigger on one of the document's state machines. Taken on the next update. */
+	bool FireMachineTrigger(const FString& Machine, const FString& Trigger);
+
+	/** The state a machine is in, or empty when the document has no such machine. */
+	FString GetMachineState(const FString& Machine) const;
+
+	/** Re-reads every machine's definition, keeping the state each one is in. What a changed `.fsm` needs. */
+	void ReloadMachines();
+
+	/**
+	 * Hides the document, playing every `exit-animation` in it first. OnDocumentHidden runs once the last
+	 * one ends, or on the next update when there are none or reduced motion is on.
+	 */
+	void HideDocument();
+
+	/** Shows a hidden document again. Cancels any exit still playing. */
+	void ShowDocument();
+
+	/** Called on the update that finds a document hidden by HideDocument has finished leaving. */
+	TFunction<void()> OnDocumentHidden;
+
+	/** Called after a machine changes state: its name, the state it left and the state it entered. */
+	TFunction<void(const FString& Machine, const FString& From, const FString& To)> OnMachineStateChanged;
+
+	FFolioMachines& GetMachines() { return Machines; }
+
 	FFolioInputModel& GetInputModel() { return InputModel; }
+
+	/** Hands input to elements that take it raw, such as `<web>`. Every host's input path consults it. */
+	Folio::FRawInputRouter& GetRawInput() { return RawInput; }
 
 private:
 	/** Mounts UI/mock/<model>.json for each model the document declares, so bindings resolve. */
@@ -161,14 +230,23 @@ private:
 
 	Rml::Context* Context = nullptr;
 	Rml::ElementDocument* Document = nullptr;
+
+	std::atomic<uint64> RenderRevision{ 0 };
 	FString DocumentPath;
 	TWeakObjectPtr<const UObject> Referencer;
 	FIntPoint Size = FIntPoint(1920, 1080);
 
 	FFolioInputModel InputModel;
 
+	Folio::FRawInputRouter RawInput;
+
 	/** Dragging, dropping and closing, which every document gets whatever hosts it. */
 	FFolioBehaviours Behaviours;
+
+	bool bHidingDocument = false;
+
+	/** The document's state machines, stepped after each context update. */
+	FFolioMachines Machines;
 
 	/** Rebuilt with the context: a model cannot be added once a document is loaded. */
 	TMap<FString, TUniquePtr<class FFolioDataModel>> DataModels;
@@ -185,7 +263,20 @@ private:
 	 */
 	double NextUpdateIn = 0.0;
 
-	bool bDirty = true;
+	/**
+	 * The document is dirty while these differ. A count rather than a flag, so a mark made on another
+	 * thread during an update is not cleared by that update finishing.
+	 */
+	std::atomic<uint32> DirtySerial{1};
+	uint32 CleanSerial = 0;
+
+	bool IsDirty() const { return DirtySerial.load() != CleanSerial; }
+
+	bool bUpdateRequested = false;
+	bool bRequestedUpdateRan = false;
+	float RequestedDelta = 0.0f;
+	float RequestedDpRatio = 1.0f;
+	float RequestedRenderScale = 1.0f;
 
 	/**
 	 * The root font size the document's own stylesheet asked for, in dp, or zero before it is known.
@@ -203,7 +294,7 @@ private:
 
 	/** The dp ratio the last update laid out with, so a scale change alone still forces a layout. */
 	float AppliedDpRatio = 0.0f;
-	const TCHAR* DirtyReason = TEXT("first frame");
+	std::atomic<const TCHAR*> DirtyReason{TEXT("first frame")};
 
 	bool bSizeToContent = false;
 	FVector2f ContentSize = FVector2f::ZeroVector;

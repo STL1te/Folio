@@ -76,8 +76,8 @@ private:
 	/** Whether a key belongs to the document rather than to the game behind it. */
 	bool ClaimsKey(const FKey& Key) const;
 
-	/** Down and up together, which is what RmlUi wants for a navigation press. */
-	bool SendNavigation(Rml::Input::KeyIdentifier Key, int32 Modifiers);
+	/** Down, and up together with it unless the key is held until its button is released. */
+	bool SendNavigation(Rml::Input::KeyIdentifier Key, int32 Modifiers, bool bRelease = true);
 
 	bool IsTakingText() const;
 
@@ -98,4 +98,7 @@ private:
 	 * runs off with the key already let go and no way to stop it.
 	 */
 	TSet<FKey> Claimed;
+
+	/** Keys whose press a raw element took, so their release goes to it too. */
+	TSet<FKey> RawKeys;
 };

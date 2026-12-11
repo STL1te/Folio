@@ -1,9 +1,11 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, MenuItemConstructorOptions, nativeTheme, net, protocol, shell } from 'electron';
+import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createShortcuts } from './shortcuts';
-import { BUILD_SCRIPTS, checkBuilds } from './builds';
+import { BUILD_SCRIPTS, checkBuilds, staleLibraries } from './builds';
 import { checkForUpdates } from './updates';
 import type { IPty } from '@lydell/node-pty';
 
@@ -63,6 +65,29 @@ function assertAllowed(target: string): string {
 	if (isInside(bundledFolio, resolved)) return resolved;
 	for (const folder of pickedFolders) if (isInside(folder, resolved)) return resolved;
 	throw new Error('path is outside the open project: ' + target);
+}
+
+/** ffmpeg on the PATH, or null when there is none. */
+function findFfmpeg(): string | null {
+	const names = process.platform === 'win32' ? ['ffmpeg.exe'] : ['ffmpeg'];
+	for (const directory of (process.env.PATH ?? '').split(path.delimiter)) {
+		for (const name of names) {
+			const candidate = path.join(directory.replace(/^"|"$/g, ''), name);
+			if (directory && fs.existsSync(candidate)) return candidate;
+		}
+	}
+	return null;
+}
+
+/** The ffmpeg arguments that turn numbered PNGs into a video or a GIF. */
+function encodeArguments(pattern: string, fps: number, target: string, format: 'mp4' | 'gif'): string[] {
+	const input = ['-y', '-loglevel', 'error', '-framerate', String(fps), '-i', pattern];
+	if (format === 'gif') {
+		// A palette made from the frames themselves, so gradients band far less than with the default one.
+		return [...input, '-filter_complex', 'split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a', '-loop', '0', target];
+	}
+	// H.264 in 4:2:0 needs even sides.
+	return [...input, '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', '-c:v', 'libx264', '-preset', 'slow', '-crf', '16', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', target];
 }
 
 function hasFolioContent(directory: string): boolean {
@@ -177,7 +202,7 @@ function gitBash(): string | null {
 }
 
 /** Starts a process in a pseudo-terminal whose output and exit the page receives by id, or says why it could not. */
-function spawnTerminal(file: string, args: string[], directory: string, cols: number, rows: number): number | string {
+function spawnTerminal(file: string, args: string[], directory: string, cols: number, rows: number, env: Record<string, string> = {}): number | string {
 	try {
 		const pty: typeof import('@lydell/node-pty') = require('@lydell/node-pty');
 		const id = nextTerminal++;
@@ -186,15 +211,15 @@ function spawnTerminal(file: string, args: string[], directory: string, cols: nu
 			cols: Math.max(2, cols),
 			rows: Math.max(2, rows),
 			cwd: fs.existsSync(directory) ? directory : app.getPath('home'),
-			env: process.env as Record<string, string>,
+			env: { ...(process.env as Record<string, string>), ...env },
 		});
 		terminals.set(id, terminal);
 		terminal.onData((data) => {
 			if (window && !window.isDestroyed()) window.webContents.send('terminal-data', id, data);
 		});
-		terminal.onExit(() => {
+		terminal.onExit(({ exitCode }) => {
 			terminals.delete(id);
-			if (window && !window.isDestroyed()) window.webContents.send('terminal-exit', id);
+			if (window && !window.isDestroyed()) window.webContents.send('terminal-exit', id, exitCode);
 		});
 		return id;
 	} catch (error) {
@@ -236,6 +261,11 @@ function rememberRecent(root: string) {
 }
 
 /** The Unreal project this checkout is a plugin of, which is what running Studio from inside one means. */
+/** The most recently opened project that still exists on disk. */
+function lastProject(): string | null {
+	return readRecent().find((root) => fs.existsSync(root)) ?? null;
+}
+
 function enclosingProject(): string | null {
 	if (app.isPackaged) return null;
 	const plugins = path.dirname(bundledFolio);
@@ -293,7 +323,10 @@ function buildMenu() {
 				item('Save All', 'save-all'),
 				item('Revert Unsaved Changes', 'revert-all'),
 				separator,
+				item('Export Animation…', 'export-animation'),
+				separator,
 				item('Create Shortcuts', 'create-shortcuts'),
+				...(app.isPackaged ? [] : [item('Rebuild and Restart', 'rebuild-restart')]),
 				separator,
 				process.platform === 'darwin' ? { role: 'close' } : item('Exit', 'quit'),
 			],
@@ -389,7 +422,7 @@ function registerIpc() {
 	ipcMain.handle('state', () => ({
 		version: app.getVersion(),
 		recent: readRecent(),
-		initialProject: argument('project') ?? enclosingProject() ?? readRecent()[0] ?? null,
+		initialProject: argument('project') ?? lastProject() ?? enclosingProject() ?? null,
 		initialDocument: argument('open') ?? null,
 		platform: process.platform,
 		shots: argument('shots') ?? null,
@@ -423,9 +456,17 @@ function registerIpc() {
 
 	ipcMain.handle('read-tree', (_event, directory: string) => {
 		const base = assertAllowed(directory);
-		return listTree(base)
-			.filter((file) => file.size <= MAX_MIRRORED_FILE_BYTES)
-			.map((file) => ({ path: file.path, data: fs.readFileSync(path.join(base, file.path)) }));
+		return listTree(base).filter((file) => file.size <= MAX_MIRRORED_FILE_BYTES);
+	});
+
+	// A few at a time, after read-tree has listed them: one reply holding a whole project's files fails past a gigabyte
+	// or so, and takes Studio down with it.
+	ipcMain.handle('read-tree-files', (_event, directory: string, paths: string[]) => {
+		const base = assertAllowed(directory);
+		return paths.map((relative) => {
+			const target = path.resolve(base, relative);
+			return isInside(base, target) ? fs.readFileSync(target) : null;
+		});
 	});
 
 	ipcMain.handle('read-file', (_event, target: string) => {
@@ -533,6 +574,41 @@ function registerIpc() {
 		return shell.openPath(resolved);
 	});
 
+	ipcMain.handle('find-ffmpeg', () => findFfmpeg());
+
+	// A folder of its own in the system's temp, for frames on their way into a video.
+	ipcMain.handle('frames-folder', () => {
+		const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'folio-frames-'));
+		pickedFolders.add(path.resolve(folder));
+		return forward(folder);
+	});
+
+	// Asks where a file will go without writing it yet: an export draws its frames after the person picks.
+	ipcMain.handle('pick-save-path', async (_event, title: string, defaultPath: string, extension: string) => {
+		fs.mkdirSync(path.dirname(defaultPath), { recursive: true });
+		const result = await dialog.showSaveDialog(window!, { title, defaultPath, filters: [{ name: extension.toUpperCase(), extensions: [extension] }] });
+		if (result.canceled || !result.filePath) return null;
+		const target = path.extname(result.filePath) ? result.filePath : result.filePath + '.' + extension;
+		savedFiles.add(path.resolve(target));
+		return forward(target);
+	});
+
+	// Encodes frame_00000.png onwards in a folder from frames-folder, then removes the folder. Resolves with an error, or ''.
+	ipcMain.handle('encode-frames', (_event, folder: string, fps: number, target: string, format: 'mp4' | 'gif') => new Promise<string>((resolve) => {
+		const frames = path.resolve(folder);
+		const resolved = path.resolve(target);
+		const ffmpeg = findFfmpeg();
+		if (!path.basename(frames).startsWith('folio-frames-') || !isInside(os.tmpdir(), frames)) return resolve('not a frames folder');
+		if (!savedFiles.has(resolved)) assertAllowed(resolved);
+		if (!ffmpeg) return resolve('ffmpeg was not found on the PATH');
+		execFile(ffmpeg, encodeArguments(path.join(frames, 'frame_%05d.png'), fps, resolved, format), { windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (error, _stdout, stderr) => {
+			fs.rmSync(frames, { recursive: true, force: true });
+			pickedFolders.delete(frames);
+			if (!error) savedFiles.add(resolved);
+			resolve(error ? (stderr.trim() || error.message) : '');
+		});
+	}));
+
 	ipcMain.handle('default-shell', () => {
 		const { file, args } = terminalShell();
 		return [file, ...args].join(' ');
@@ -554,10 +630,19 @@ function registerIpc() {
 		return spawnTerminal(file, args, directory, cols, rows);
 	});
 	// Only Folio's own build scripts, named rather than passed, so the page cannot run anything else this way.
-	ipcMain.handle('terminal-build', (_event, which: keyof typeof BUILD_SCRIPTS, cols: number, rows: number) => {
+	ipcMain.handle('terminal-build', (_event, which: keyof typeof BUILD_SCRIPTS | 'studio', cols: number, rows: number) => {
+		const bash = process.platform === 'win32' ? gitBash() : '/bin/bash';
+		if (which === 'studio') {
+			// The checkout this Studio runs from, which need not be the one the open project uses.
+			const checkout = path.resolve(studioDir, '..', '..');
+			if (app.isPackaged || !fs.existsSync(path.join(checkout, 'scripts', 'studio.sh'))) return 'This copy of Folio Studio was not built from a checkout, so there is nothing to rebuild it from.';
+			if (!bash) return `Git Bash was not found. Run scripts/studio.sh build from a bash shell in ${checkout}.`;
+			// Stale Unreal libraries stop the editor building, so they are rebuilt first when the patches changed.
+			const steps = [...(staleLibraries(checkout) ? ['./' + BUILD_SCRIPTS.libraries] : []), './scripts/studio.sh build'];
+			return spawnTerminal(bash, ['-c', `cd "${forward(checkout)}" && ${steps.join(' && ')}`], checkout, cols, rows, { FOLIO_STUDIO_RUNNING: '1' });
+		}
 		const script = project && BUILD_SCRIPTS[which];
 		if (!project || !script) return 'Nothing to build.';
-		const bash = process.platform === 'win32' ? gitBash() : '/bin/bash';
 		if (!bash) return `Git Bash was not found. Run ${script} from a bash shell in ${project.folioRoot}.`;
 		return spawnTerminal(bash, ['-c', `cd "${forward(project.folioRoot)}" && ./${script}`], project.folioRoot, cols, rows);
 	});
@@ -666,6 +751,13 @@ function registerIpc() {
 		return found?.accelerator ?? null;
 	});
 	ipcMain.on('test-log', (_event, line: string) => console.log(line));
+	ipcMain.on('relaunch', () => {
+		// A scripted test would relaunch into itself.
+		if (testing) return console.log('[relaunch]');
+		closeTerminals();
+		app.relaunch();
+		app.exit(0);
+	});
 	ipcMain.on('quit', (_event, code: number) => {
 		closeTerminals();
 		app.exit(code);

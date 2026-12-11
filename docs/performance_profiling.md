@@ -32,6 +32,27 @@ In order of likelihood:
 
 Text is rarely the cost. Glyphs are size-independent distance fields, so text at a new size costs no atlas work and `transform: scale` on text costs nothing. Generating a glyph the first time shows up under **Load texture**.
 
+## Update screens off the game thread
+
+If layout and animation show up under `Folio_Update` on the game thread, you can move a screen's update to a worker thread. Set **Update Thread** on the Folio widget to **Worker**, or turn on **Update Off Game Thread** in Project Settings > Plugins > Folio for every widget left on **Project Default**. Those screens then update on a worker while the world ticks, and Slate waits for the worker before it draws. The game thread still draws them and reads their data models.
+
+The cost is a frame of latency. What a screen shows, including the response to a click or a key, is one frame behind the game. That is why it is off by default. A HUD that only reports state is usually fine a frame behind, and a menu the player drives with the cursor may not be, so you can choose per widget. `SetUpdateThread` changes it at runtime.
+
+- A marker document (`UFolioMarkerDocument`) has its own **Update Thread**, Game Thread by default whatever the project setting says. Set it to Worker for markers that change every frame. A hundred changing nameplates then spend about 1 ms of their update on the worker. Its position still follows the camera in the same frame.
+- A world-space document (`UFolioWorldDocument`) also has its own **Update Thread**, Game Thread by default. On Worker, its update runs while the world ticks and Folio records the result after the actors tick, so the scene draws it a frame behind, the same as a screen. Pointer input to it is a frame behind too.
+- Game code that calls into a document while the worker is running waits for it to finish. Calls through `UFolioWidget` and the document host take the lock for you. Code that reaches into the RmlUi DOM directly has to take `FOLIO_RML_SCOPE()` itself.
+- `folio.UpdateOffGameThread 1` or `0` puts every screen, marker and world-space document on the worker or on the game thread while you compare the two in Insights. `-1` goes back to what each widget, marker, world-space document and the project setting say.
+
+## Set a value that changes every frame from C++
+
+A binding like `data-style-transform="'scaleX(' + m.Health + ')'"` builds a string each time the value moves, and the document parses it back. For a few values that change every frame, such as a bar's fill, you can set the transform from C++ instead. Give the element an id and call `SetElementTransform` on the Folio widget:
+
+```cpp
+Widget->SetElementTransform(TEXT("health-fill"), FVector2D::ZeroVector, FVector2D(Health, 1.0));
+```
+
+The translation comes before the scale, and `bTranslationInPercent` measures it in the element's own size, as `translateX(50%)` does. The element is found by id once and remembered until the document changes. On the bench's party frames this took about 0.1 ms off the game thread. See [the benchmarks](benchmarks.md).
+
 ## What a layer effect costs
 
 `box-shadow`, `filter`, `backdrop-filter` and `mask-image` each render the element into an offscreen target and read it back. None of this is visible in a screenshot.
@@ -96,9 +117,13 @@ Anything can be baked: a glow behind a panel, a masked plate, a gradient stack. 
 Canvas->MarkDirty(TEXT("my own reason"));
 ```
 
+**Something is placed wrongly after it changes, or a screen shows an old frame.** Folio lays out only the parts of a document that changed, and hands Slate a settled document's last paint again instead of drawing it. Run `folio.Layout.Cache 0`, then `folio.Paint.Replay 0`. If either makes the symptom go away, that is the cause. `folio.Layout.CacheVerify 1` lays out every pass a second time without the cache and logs the element that landed differently, and `uipreview --layout-cache-check` does the same outside the engine. Code that changes the DOM directly has to call `MarkDirty`, as it does for the invalidation path, or the replayed paint is the one from before the change.
+
 **A document never idles.** The trace says `next update in 0.000s` on every line. Something runs forever: `uipreview` reports it as `I-PERF-NEVERIDLES`, and Folio Studio's **Activity** panel names it. Usually one element still transitioning something invisible, or a polled data model.
 
 **`uipreview --strict` fails with `W-PERF-RESIZINGLAYER`.** A layer effect sits on an element whose box is transitioned. Transition `transform: scaleX()` on a fixed box instead, or bake the effect and animate the texture.
+
+**`uipreview` or Folio Studio reports `W-PERF-OVERSIZEDIMAGE`.** An image is far larger than the document draws it, and every copy costs its full size in memory once decoded: 95 MB for a 5000x5000 PNG. Resize it to the size the warning names; in Folio Studio, **Resize...** on the row in **Problems** does it in place.
 
 **A baked effect is faint and the wrong shape in game.** It was baked with the preview, where the same inset shadow peaks at alpha 16 instead of the engine's 70, with a different falloff. `uipreview --bake` refuses these with `E-BAKE-NEEDSENGINE` and prints the `folio.Bake` line to use; re-bake with that.
 

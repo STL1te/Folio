@@ -4,6 +4,7 @@
 #include "FolioScale.h"
 #include "FolioNavigation.h"
 #include "FolioUiSounds.h"
+#include "FolioUpdateThread.h"
 
 #include "CoreMinimal.h"
 #include "Layout/Children.h"
@@ -45,6 +46,7 @@ public:
 		, _Supersample(1)
 		, _SizeToContent(false)
 		, _MaxContentWidth(0.0f)
+		, _UpdateThread(EFolioUpdateThread::ProjectDefault)
 	{}
 		/** Document to load, relative to the project directory. */
 		SLATE_ARGUMENT(FString, DocumentPath)
@@ -76,6 +78,9 @@ public:
 
 		/** In dp. The width text wraps at while sizing to content; zero for no limit. */
 		SLATE_ARGUMENT(float, MaxContentWidth)
+
+		/** Where the document runs its update. See EFolioUpdateThread. */
+		SLATE_ARGUMENT(EFolioUpdateThread, UpdateThread)
 	SLATE_END_ARGS()
 
 	SFolioCanvas();
@@ -113,6 +118,9 @@ public:
 	 * the resample.
 	 */
 	void SetSupersample(int32 InSamples);
+
+	/** Where the document runs its update. Takes effect on the next tick. */
+	void SetUpdateThread(EFolioUpdateThread InUpdateThread) { UpdateThread = InUpdateThread; }
 
 	/**
 	 * Reports the document's content as the desired size, the way UMG's text and auto-sized boxes do.
@@ -192,6 +200,7 @@ public:
 	virtual FReply OnKeyChar(const FGeometry& MyGeometry, const FCharacterEvent& CharacterEvent) override;
 	virtual FReply OnAnalogValueChanged(const FGeometry& MyGeometry, const FAnalogInputEvent& AnalogEvent) override;
 	virtual FReply OnFocusReceived(const FGeometry& MyGeometry, const FFocusEvent& FocusEvent) override;
+	virtual FCursorReply OnCursorQuery(const FGeometry& MyGeometry, const FPointerEvent& CursorEvent) const override;
 	virtual void OnFocusLost(const FFocusEvent& FocusEvent) override;
 
 	/**
@@ -354,8 +363,8 @@ public:
 	bool RouteGamepadAnalog(const FAnalogInputEvent& AnalogEvent);
 
 private:
-	/** Sends a navigation key both ways, since RmlUi expects a press to be released. */
-	bool SendNavigation(Rml::Input::KeyIdentifier Key, int32 Modifiers);
+	/** Sends a navigation key down, and up too unless the caller releases it when the button comes up. */
+	bool SendNavigation(Rml::Input::KeyIdentifier Key, int32 Modifiers, bool bRelease = true);
 
 	/** Records the device, which the module then publishes to every document. */
 	void NoteDevice(Folio::EInputDevice Device);
@@ -377,6 +386,9 @@ public:
 	 */
 	DECLARE_DELEGATE_OneParam(FOnUnclaimedKey, FKey);
 	FOnUnclaimedKey OnUnclaimedKey;
+
+	DECLARE_DELEGATE_OneParam(FOnNonTextAscii, TCHAR);
+	FOnNonTextAscii OnNonTextAscii;
 
 	/**
 	 * Keys the game wants while this document holds focus.
@@ -460,6 +472,8 @@ private:
 	/** One to draw straight to the screen. */
 	int32 Supersample = 1;
 
+	EFolioUpdateThread UpdateThread = EFolioUpdateThread::ProjectDefault;
+
 	/** What the last paint drew natively, for the report. Mutable: painting is const. */
 	mutable int32 NativeTextRuns = 0;
 
@@ -493,6 +507,24 @@ private:
 	 */
 	mutable TSharedPtr<struct FFolioRetainedText> RetainedText;
 
+	/** The last direct paint's Slate output, handed over again while the document has not updated. */
+	mutable TSharedPtr<struct FFolioPaintCache> PaintCache;
+
+	/** folio.Paint.SingleElement: the document as one Slate element drawn on the render thread, and what it was drawn for. */
+	mutable TSharedPtr<class ICustomSlateElement, ESPMode::ThreadSafe> ScreenElement;
+	mutable uint64 ScreenRevision = 0;
+	mutable FSlateRenderTransform ScreenTransform;
+	mutable FSlateRect ScreenClip;
+	mutable FIntPoint ScreenSize = FIntPoint::ZeroValue;
+
+	/** The document whose recording left something out, which paints through the per-draw path instead. */
+	mutable const void* ScreenUnsupportedDocument = nullptr;
+	mutable int32 ScreenLossyCount = 0;
+
+	/** Paints the document through folio.Paint.SingleElement, or returns false to leave it to the direct path. */
+	bool PaintSingleElement(const FGeometry& Paint, const FSlateRect& CullingRect, FSlateWindowElementList& OutDrawElements,
+		int32 LayerId, FIntPoint InContextSize) const;
+
 	/** A transparent RGBA8 target of this size, for the two above. */
 	static class UTextureRenderTarget2D* MakeTarget(FIntPoint Size);
 
@@ -523,5 +555,14 @@ private:
 	 * this a document is never idle and the invalidation never engages.
 	 */
 	TOptional<FIntPoint> LastMousePosition;
+
+	/** Set while a double click is delivered as a press, so a raw element can tell the two apart. */
+	bool bDoubleClicking = false;
+
+	/** Keys whose press a raw element took, so their release goes to it too. */
+	TSet<FKey> RawKeys;
+
+	/** Pad buttons sent as a held navigation key, and the key their release sends. */
+	TMap<FKey, Rml::Input::KeyIdentifier> HeldNavigation;
 	int32 LastMouseModifiers = 0;
 };

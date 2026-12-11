@@ -1,5 +1,6 @@
 #include "FolioMarkerDocument.h"
 
+#include "FolioAsyncUpdate.h"
 #include "FolioDocumentHost.h"
 
 #include "FolioDocumentPath.h"
@@ -15,7 +16,11 @@
 #include "Engine/GameViewportClient.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
+#include "Engine/LocalPlayer.h"
 #include "Kismet/GameplayStatics.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "SceneView.h"
+#include "Engine/World.h"
 
 TArray<UFolioMarkerDocument*> UFolioMarkerDocument::LiveMarkers;
 
@@ -118,6 +123,28 @@ void UFolioMarkerDocument::TickComponent(const float DeltaTime, const ELevelTick
 		return;
 	}
 
+	// On the worker, RmlUi belongs to it while the world ticks: the data is read and the next update asked
+	// for once it has finished, in RequestWorkerUpdates. Only the placement is worked out here.
+	bOnWorker = Folio::Async::UsesWorker(UpdateThread) && Host->IsLaidOut();
+	if (bOnWorker)
+	{
+		static const bool bHooked = [] {
+			Folio::Async::OnFinished().AddStatic(&UFolioMarkerDocument::RequestWorkerUpdates);
+			return true;
+		}();
+		(void)bHooked;
+
+		PendingDeltaTime += DeltaTime;
+		float WorkerOpacity = 1.0f;
+		bOnScreen = IsVisible() && Project(WorkerOpacity);
+		Placement.Host = Host.Get();
+		Placement.Size = GetLaidOutSize();
+		Placement.Opacity = WorkerOpacity;
+		Placement.SortOrder = SortOrder;
+		Placement.PlayerIndex = PlayerIndex;
+		return;
+	}
+
 	// Before anything else, and whether or not the marker is on screen. A polled model is only noticed
 	// by being read, so without this a marker shows whatever its source held the instant the document
 	// loaded and never changes again - and never marks itself dirty, which leaves the invalidation path
@@ -155,6 +182,62 @@ void UFolioMarkerDocument::TickComponent(const float DeltaTime, const ELevelTick
 
 namespace
 {
+	/**
+	 * UGameplayStatics::ProjectWorldToScreen, with the view's projection worked out once a frame for every
+	 * marker rather than once each. Recomputed whenever the frame, the player, the camera's view or the
+	 * viewport's size differ, so a camera that moves between two markers' ticks is still followed.
+	 */
+	bool ProjectWorldToScreen(APlayerController* Controller, const FVector& WorldPosition, FVector2D& OutScreen)
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(FolioMarkerDocument::ProjectWorldToScreen);
+
+		OutScreen = FVector2D::ZeroVector;
+		ULocalPlayer* const Player = Controller ? Controller->GetLocalPlayer() : nullptr;
+		if (!Player || !Player->ViewportClient || !Player->ViewportClient->Viewport || !Controller->PlayerCameraManager)
+		{
+			return UGameplayStatics::ProjectWorldToScreen(Controller, WorldPosition, OutScreen);
+		}
+
+		struct FCached
+		{
+			uint64 Frame = ~uint64(0);
+			TWeakObjectPtr<ULocalPlayer> Player;
+			FMinimalViewInfo View;
+			FIntPoint ViewportSize = FIntPoint::ZeroValue;
+			bool bValid = false;
+			FMatrix ViewProjection;
+			FIntRect ViewRect;
+		};
+		static FCached Cached;
+
+		const FMinimalViewInfo& View = Controller->PlayerCameraManager->GetCameraCacheView();
+		const FIntPoint ViewportSize = Player->ViewportClient->Viewport->GetSizeXY();
+		if (Cached.Frame != GFrameCounter || Cached.Player.Get() != Player || Cached.ViewportSize != ViewportSize
+			|| !Cached.View.Equals(View))
+		{
+			Cached.Frame = GFrameCounter;
+			Cached.Player = Player;
+			Cached.View = View;
+			Cached.ViewportSize = ViewportSize;
+
+			FSceneViewProjectionData Projection;
+			Cached.bValid = Player->GetProjectionData(Player->ViewportClient->Viewport, Projection);
+			if (Cached.bValid)
+			{
+				Cached.ViewProjection = Projection.ComputeViewProjectionMatrix();
+				Cached.ViewRect = Projection.GetConstrainedViewRect();
+			}
+		}
+
+		if (!Cached.bValid)
+		{
+			return false;
+		}
+
+		const bool bInFront = FSceneView::ProjectWorldToScreen(WorldPosition, Cached.ViewRect, Cached.ViewProjection, OutScreen);
+		return bInFront && Controller->PostProcessWorldToScreen(WorldPosition, OutScreen, /*bPlayerViewportRelative*/ false);
+	}
+
 	/**
 	 * How far through a distance band a marker is: 1 before it starts, 0 at the end.
 	 *
@@ -238,7 +321,7 @@ bool UFolioMarkerDocument::Project(float& OutOpacity)
 	ApplyTransition(DistanceTransition, DistanceAlpha, TransitionScale, OutOpacity, TransitionScaleFactor);
 
 	FVector2D Screen = FVector2D::ZeroVector;
-	const bool bInFront = UGameplayStatics::ProjectWorldToScreen(Controller, Location, Screen);
+	const bool bInFront = ProjectWorldToScreen(Controller, Location, Screen);
 
 	// Viewport pixels in, dp out. Everything below is in dp because that is what the document is laid
 	// out in, and mixing the two is the mistake this exists to stop a game making.
@@ -328,11 +411,39 @@ bool UFolioMarkerDocument::GetScreenRect(FVector2D& TopLeft, FVector2D& RectSize
 	return bOnScreen;
 }
 
+void UFolioMarkerDocument::RequestWorkerUpdates()
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(FolioMarkerDocument::RequestWorkerUpdates);
+
+	for (UFolioMarkerDocument* Marker : LiveMarkers)
+	{
+		if (!Marker || !Marker->bOnWorker || !Marker->Host.IsValid())
+		{
+			continue;
+		}
+
+		FFolioDocumentHost& Host = *Marker->Host;
+		Host.TickDataModels();
+		Host.SetSizeToContent(Marker->bSizeToContent);
+
+		const FVector2D Room = Marker->bSizeToContent
+			? FVector2D(Marker->MaxContentWidth > 0.0f ? Marker->MaxContentWidth : 8192.0f, 8192.0f)
+			: Marker->Size;
+		Host.SetSize(FIntPoint(FMath::Max(1, FMath::RoundToInt(Room.X)), FMath::Max(1, FMath::RoundToInt(Room.Y))));
+
+		Host.TakeRequestedUpdate();
+		Host.RequestUpdate(Marker->PendingDeltaTime, 1.0f, 1.0f);
+		Folio::Async::NoteRequest();
+		Marker->PendingDeltaTime = 0.0f;
+		Marker->WorkerContentSize = Host.GetContentSize();
+	}
+}
+
 FVector2D UFolioMarkerDocument::GetLaidOutSize() const
 {
 	if (bSizeToContent && Host.IsValid())
 	{
-		const FVector2f Content = Host->GetContentSize();
+		const FVector2f Content = bOnWorker ? WorkerContentSize : Host->GetContentSize();
 		if (Content.X > 0.0f || Content.Y > 0.0f)
 		{
 			// Rounded up, so the body never wraps for want of a fraction of a dp.

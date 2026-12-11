@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "FolioRmlUi.h"
 #include "UObject/WeakObjectPtr.h"
+#include "FieldNotificationId.h"
 
 #include <RmlUi/Core/DataModelHandle.h>
 
@@ -67,9 +68,15 @@ public:
 		int IntValue = 0;
 		float FloatValue = 0.0f;
 		Rml::String StringValue;
+
+		/** The text StringValue was converted from, so an unchanged string, name or text is not converted again. */
+		FString Source;
+		FName SourceName;
+		bool bHasSource = false;
 	};
 
 	struct FLeaf;
+	struct FArrayField;
 
 	/** One bound property, and the copy of it RmlUi holds the address of. */
 	struct FField
@@ -77,12 +84,13 @@ public:
 		FProperty* Property = nullptr;
 		Rml::String Name;
 		FValue Value;
-		/** Struct members use the same read-only mirrors as a struct inside an array row. */
-		TArray<TUniquePtr<FLeaf>> Members;
 
 		FDelegateHandle Notification;
 		/** Kept so a write can announce itself, not only so the subscription can be removed. */
 		UE::FieldNotification::FFieldId FieldId;
+
+		/** Notified since the last Tick, which is where it is read. */
+		bool bPending = false;
 
 		/** Whose property this is. RmlUi hands Set the field, and the write needs the object. */
 		FFolioObjectModel* Owner = nullptr;
@@ -90,9 +98,12 @@ public:
 		/** False for a property the author marked read-only, so markup cannot write it. */
 		bool bWritable = false;
 		bool bWarnedReadOnly = false;
+
+		/** The members of a struct property, so `{{ Slider.Value }}` reaches inside it. Empty for anything else. */
+		TArray<TUniquePtr<FLeaf>> Members;
 	};
 
-	/** One value inside one element of a bound array. Read only: markup cannot write into a TArray. */
+	/** One value inside one element of a bound array, or inside a struct. Read only: markup cannot write into a TArray. */
 	struct FLeaf
 	{
 		FProperty* Property = nullptr;
@@ -104,6 +115,9 @@ public:
 		 * else. The struct as a whole still reads as its exported text.
 		 */
 		TArray<TUniquePtr<FLeaf>> Members;
+
+		/** Set when the member is itself a TArray, so `data-for="item : Row.Items"` iterates it inside a row. */
+		TUniquePtr<FArrayField> List;
 	};
 
 	/** One element of a bound array: a bag of members, or a single value. */
@@ -114,7 +128,7 @@ public:
 	};
 
 	/**
-	 * One bound TArray, mirrored element by element.
+	 * One bound TArray, mirrored element by element: a property of the source, or a member inside a row or struct.
 	 *
 	 * The member list is resolved once from the inner property's type rather than per element, which
 	 * is what makes `{{ Row.Name }}` resolve without a registered struct. For an array of objects that
@@ -133,8 +147,14 @@ public:
 
 		TArray<TUniquePtr<FRow>> Rows;
 
+		/** How deep the rows' members sit, so nested structs and lists stop at the same limit wherever they start. */
+		int32 Depth = 1;
+
 		FDelegateHandle Notification;
 		UE::FieldNotification::FFieldId FieldId;
+
+		/** Notified since the last Tick, which is where it is read. */
+		bool bPending = false;
 	};
 
 private:
@@ -156,8 +176,8 @@ private:
 	 */
 	bool BindArray(Rml::DataModelConstructor& Constructor, FArrayProperty& Property);
 
-	/** Calls the function with whatever the expression supplied, defaulting anything it did not. */
-	void Invoke(UFunction* Function, const Rml::VariantList& Arguments) const;
+	/** Calls the function on Object with whatever the expression supplied, defaulting anything it did not. */
+	static void Invoke(UObject* Object, UFunction* Function, const Rml::VariantList& Arguments);
 
 	/** Reads the property into the mirror. Returns true when the value actually moved. */
 	bool Refresh(FField& Field);
@@ -166,12 +186,13 @@ private:
 	 * Re-reads a bound array: its length, then every mirrored value in it.
 	 *
 	 * Returns true when anything moved, including a change of length, which is what makes `data-for`
-	 * rebuild its children rather than reuse them against stale values.
+	 * rebuild its children rather than reuse them against stale values. Changed, when given, receives
+	 * where, relative to the array; an empty address means its length moved.
 	 */
-	bool Refresh(FArrayField& Field);
+	bool Refresh(FArrayField& Field, TArray<Rml::DataAddress>* Changed = nullptr);
 
-	/** Builds the mirrors for one element, from the member list the array resolved at mount. */
-	TUniquePtr<FRow> MakeRow(const FArrayField& Field) const;
+	/** Refreshes the array and dirties what moved in it: each changed value, or the whole array if its length moved. */
+	bool RefreshAndDirty(FArrayField& Field);
 
 	/**
 	 * Writes a value from markup back through the property to the source object.
@@ -196,7 +217,4 @@ private:
 
 	int32 Commands = 0;
 	bool bPolling = false;
-
-	/** Set by the notification path, read and cleared by Tick, so a notified change reaches the canvas. */
-	bool bNotified = false;
 };

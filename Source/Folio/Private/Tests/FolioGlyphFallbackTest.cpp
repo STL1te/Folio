@@ -3,6 +3,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "FolioModule.h"
+#include "FolioRenderInterface.h"
 #include "FolioRmlUi.h"
 
 #include "FolioCore/FolioFontEngine.h"
@@ -26,8 +27,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioGlyphFallbackTest, "Folio.Font.GlyphFallb
 
 bool FFolioGlyphFallbackTest::RunTest(const FString&)
 {
-	Folio::FFolioFontEngine* Engine = FFolioModule::IsAvailable() ? FFolioModule::Get().GetFontEngine() : nullptr;
-	if (!Engine)
+	Folio::FFolioFontEngine* HostEngine = FFolioModule::IsAvailable() ? FFolioModule::Get().GetFontEngine() : nullptr;
+	if (!HostEngine || !FFolioModule::Get().GetRenderInterface())
 	{
 		AddError(TEXT("no font engine; RmlUi failed to start"));
 		return false;
@@ -41,6 +42,15 @@ bool FFolioGlyphFallbackTest::RunTest(const FString&)
 	}
 
 	const FString Fonts = FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir()) / TEXT("fonts");
+
+	// Project fallback faces can take priority over the two faces this test compares.
+	Folio::FFolioFontEngine Fixture(*FFolioModule::Get().GetRenderInterface(), {}, 1024, false);
+	Folio::FFolioFontEngine* Engine = &Fixture;
+	if (!TestTrue(TEXT("the isolated engine is valid"), Engine->IsValid()))
+	{
+		return false;
+	}
+	TestTrue(TEXT("the fixture does not replace the host engine"), Folio::FFolioFontEngine::Get() == HostEngine);
 
 	// Two faces of this test's own, so the result does not depend on which fonts the game ships.
 	// Roboto Mono covers Latin-1 and stops; Inter carries the rest of the Latin blocks, so the

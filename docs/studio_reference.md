@@ -13,8 +13,9 @@ Every panel, mouse action, shortcut and setting in [Folio Studio](studio.md).
 - **Outline** shows the document's elements. Right-click one for cut, copy, paste, duplicate, delete and wrap.
 - **Code** completes as you type: tags, attributes, RCSS properties and their values, classes from every stylesheet the document links, and inside a binding the model's fields, a row's members and its commands. Hover a name for what it does; Ctrl+click a class, id, binding or `href` to go to where it is defined. CSS that RCSS silently ignores, such as `text-shadow` or `transition: opacity 120ms`, is underlined with what to write instead, and so is whatever the renderer or the schema reports.
 - **Data** lists each model the document binds and creates mocks and schemas. See [show a document's data](studio.md#show-a-documents-data).
-- **Timeline** (Ctrl+Shift+T) holds the document's clock. Play it from the first frame, or drag to any moment, to see an entry animation that otherwise finishes before you look.
-- **Problems** lists what the renderer rejected, what the accessibility checks found (contrast, text size, hit target size, controls with no name or no visible focus) and costly effects, with file and line. **With Notes** adds what needs no change, such as the mock it mounted. **Contrast** sets the ratio normal text is held to: 7:1 for a high-contrast theme. **Check Flashing** plays the document for three seconds from its first frame and reports flashing over three times a second, a seizure risk.
+- **Timeline** (Ctrl+Shift+T) holds the document's clock. Play it from the first frame, or drag to any moment, to see an entry animation that otherwise finishes before you look. Below it is a row for each animation and transition on the document's elements, from stylesheets you can edit. Drag a key to move it, drag a bar to change its delay or its right edge to change its length, choose an easing from the row's menu, and click a key to edit its values. Each change is written to the rule or `@keyframes` it came from. Click a row's name to open it in **Code**.
+- **State Machine** draws a state machine as a graph and edits it, and pokes the one running on the canvas. See [editing in Studio](state_machines.md#editing-in-studio).
+- **Problems** lists what the renderer rejected, what the accessibility checks found (contrast, text size, hit target size, controls with no name or no visible focus) and costly effects and oversized images, with file and line. **Resize...** on an oversized image's row shrinks the file on disk to the size it is drawn at. **With Notes** adds what needs no change, such as the mock it mounted. **Contrast** sets the ratio normal text is held to: 7:1 for a high-contrast theme. **Check Flashing** plays the document for three seconds from its first frame and reports flashing over three times a second, a seizure risk.
 - **Screen Reader** lists what a screen reader reads out, in the order it reads it. A control with no name is shown in yellow; give it `folio-label`. Click a line to select its element.
 - **Activity** says whether the document idles in the game, and names every animation that runs forever, what can wake it, and every element drawing a layer.
 - **Terminal** is a shell in the project's folder. Copy is Ctrl+Shift+C, paste is Ctrl+V.
@@ -66,9 +67,19 @@ Right-click an element, then **Bake to PNG**, to render it alone to an image, so
 
 Right-click an `.rml` in **Files** to bake the whole document, or a folder to bake every document in it to a PNG of the same name, into that folder or one you choose. A layer effect has to be baked in the editor with `folio.Bake`; see [bake a layer effect](performance_profiling.md#bake-a-layer-effect).
 
+## Export Animation
+
+Click **Export…** on the timeline, or use **File > Export Animation**, to render the document from its first frame to an MP4, a GIF or numbered PNGs. Each frame is drawn at the time it belongs to, so a slow export still plays at full speed.
+
+- **Length** is the timeline's length, up to 120 seconds.
+- **Frame rate** is 24, 30 or 60 frames per second.
+- **Samples** and **Background** work as they do for Bake to PNG. A video has no transparency, so with no background it is drawn over black.
+
+MP4 and GIF need `ffmpeg` on the PATH. Without it, only PNG sequence is offered, and you can encode the frames yourself. Frames are drawn with the size and player settings the canvas shows.
+
 ## Pack sprites
 
-![The Sprites panel with Mario frames packed into an atlas](images/studio_sprites.png)
+![The Sprites panel with a character's frames packed into an atlas](images/studio_sprites.png)
 
 Right-click a folder of PNG frames in **Files** and choose **Pack PNGs as Sprites**, or click **Frames Folder** in **Sprites** for a folder outside `UI/`. Rename each sprite in its row, untick a frame to leave it out, and drag rows to set the atlas order. Click a cell in the atlas preview to rename its frame. **Pack** writes:
 

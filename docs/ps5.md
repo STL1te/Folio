@@ -20,7 +20,7 @@ platform extension's `Platforms/PS5/Source/ThirdParty/FreeType2` layout. Overrid
 `FOLIO_FREETYPE_LIB` if your engine stores it elsewhere. HarfBuzz uses the engine's
 module as it does on desktop.
 
-CMake stages the pinned, patched RmlUi and msdfgen libraries under
+CMake stages the pinned RmlUi, msdfgen and SheenBidi libraries under
 `Source/ThirdParty/*/lib/PS5`. They are ignored by Git. To stage outside the plugin,
 set `FOLIO_STAGE_ROOT`; copy the resulting PS5 library directories, including the
 `RMLUI_PATCHES` stamp, into the plugin after comparing the generated headers with

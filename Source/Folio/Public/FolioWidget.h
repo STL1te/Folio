@@ -7,6 +7,7 @@
 
 #include "FolioScale.h"
 #include "FolioNavBindings.h"
+#include "FolioUpdateThread.h"
 
 #include "FolioWidget.generated.h"
 
@@ -154,6 +155,19 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Folio|Scale", meta = (ClampMin = "1", ClampMax = "4"))
 	int32 Supersample = 1;
 
+	/**
+	 * Where this document runs its update (style, layout and animation).
+	 *
+	 * Worker frees that time on the game thread, and what is drawn is then one frame behind the game. Project
+	 * Default follows Update Off Game Thread in the project settings. See docs/performance_profiling.md.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Folio|Performance")
+	EFolioUpdateThread UpdateThread = EFolioUpdateThread::ProjectDefault;
+
+	/** Changes where this document runs its update, from the next frame. */
+	UFUNCTION(BlueprintCallable, Category = "Folio|Performance")
+	FOLIO_API void SetUpdateThread(EFolioUpdateThread InUpdateThread);
+
 	/** Loads a different document, replacing whatever is up. */
 	UFUNCTION(BlueprintCallable, Category = "Folio")
 	FOLIO_API void LoadDocument(const FString& InDocumentPath);
@@ -206,6 +220,19 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Folio")
 	FOLIO_API bool SetElementMarkup(const FString& ElementId, const FString& Markup);
+
+	/**
+	 * Sets an element's `transform` to a translation and then a scale, from numbers rather than RCSS text.
+	 *
+	 * For a value the game drives every frame, such as a bar's fill, where a data binding would build a string for
+	 * the document to parse. A translation in percent is of the element's own size, as `translateX(50%)` is.
+	 * The element is looked up by id once and remembered until the document changes.
+	 *
+	 * False if no document is up or nothing carries that id.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	FOLIO_API bool SetElementTransform(const FString& ElementId, FVector2D ElementTranslation, FVector2D ElementScale,
+		bool bTranslationInPercent = false);
 
 	/** Completes a revealing `<text>` at once, as a player pressing skip would. */
 	UFUNCTION(BlueprintCallable, Category = "Folio")
@@ -301,6 +328,9 @@ public:
 	/** Keeps RmlUi mutations in Folio's module, including its event specification in editor builds. */
 	FOLIO_API bool ScrollElementIntoView(const FString& ElementId);
 
+	/** Activates a visible, enabled element without moving focus. */
+	FOLIO_API bool ClickElement(const FString& ElementId);
+
 	/** Send a semantic navigation press through the same path as keyboard/gamepad input. */
 	UFUNCTION(BlueprintCallable, Category = "Folio|Navigation")
 	FOLIO_API bool Navigate(EFolioNavAction Action);
@@ -320,11 +350,65 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Folio")
 	FOLIO_API bool ScrollElement(const FString& ElementId, float Fraction);
 
+	/**
+	 * Sets a bool input on one of the document's state machines.
+	 *
+	 * A machine is named by the id of the element carrying `folio-machine`, or by its file's name
+	 * (`door` for `machines/door.fsm`) when that element has no id. The machine steps on the next
+	 * frame, exactly as it would for a bound `folio-input-*` attribute changing. See docs/state_machines.md.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Folio|State Machine")
+	FOLIO_API bool SetMachineBool(const FString& Machine, const FString& Input, bool bValue);
+
+	/** Sets a number input on one of the document's state machines. */
+	UFUNCTION(BlueprintCallable, Category = "Folio|State Machine")
+	FOLIO_API bool SetMachineNumber(const FString& Machine, const FString& Input, float Value);
+
+	/** Sets an enum input on one of the document's state machines, by the name of the value. */
+	UFUNCTION(BlueprintCallable, Category = "Folio|State Machine")
+	FOLIO_API bool SetMachineEnum(const FString& Machine, const FString& Input, const FString& Value);
+
+	/** Fires a trigger, as `folio-fire` does from markup. A state not waiting for it ignores it. */
+	UFUNCTION(BlueprintCallable, Category = "Folio|State Machine")
+	FOLIO_API bool FireMachineTrigger(const FString& Machine, const FString& Trigger);
+
+	/** The state a machine is in, or empty when the document has no such machine. */
+	UFUNCTION(BlueprintPure, Category = "Folio|State Machine")
+	FOLIO_API FString GetMachineState(const FString& Machine) const;
+
+	DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FFolioMachineStateChanged, const FString&, Machine, const FString&, FromState, const FString&, ToState);
+
+	/** A state machine in the document entered a state. FromState is empty for the first state it enters. */
+	UPROPERTY(BlueprintAssignable, Category = "Folio|State Machine")
+	FFolioMachineStateChanged OnMachineStateChanged;
+
+	/**
+	 * Hides the document, playing every `exit-animation` in it first, then broadcasts OnDocumentHidden.
+	 * With bRemoveWhenHidden the widget also removes itself from its parent once the exits end.
+	 * A plain RemoveFromParent removes it at once, without exits.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	FOLIO_API void HideDocument(bool bRemoveWhenHidden = false);
+
+	/** Shows a document hidden by HideDocument again, cancelling any exit still playing. */
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	FOLIO_API void ShowDocument();
+
+	DECLARE_DYNAMIC_MULTICAST_DELEGATE(FFolioDocumentHidden);
+
+	/** The document finished leaving after HideDocument. */
+	UPROPERTY(BlueprintAssignable, Category = "Folio")
+	FFolioDocumentHidden OnDocumentHidden;
+
 	/** A key the document had no meaning for, so a game can bind one while a screen is up. */
 	DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FFolioUnclaimedKey, FKey, Key);
 
 	UPROPERTY(BlueprintAssignable, Category = "Folio")
 	FFolioUnclaimedKey OnUnclaimedKey;
+
+	/** Observes printable ASCII outside text entry without consuming it. */
+	DECLARE_MULTICAST_DELEGATE_OneParam(FFolioNonTextAscii, TCHAR);
+	FFolioNonTextAscii OnNonTextAscii;
 
 	/**
 	 * Takes a key for the game while this document holds focus.
@@ -390,7 +474,14 @@ private:
 	/** @return The element with that id in the document that is up, or null. */
 	Rml::Element* ResolveElement(const FString& ElementId) const;
 
+	/** Elements SetElementTransform has looked up, and the document they belong to. */
+	TSharedPtr<struct FFolioResolvedElements> ResolvedElements;
+
 	void HandleTextRevealed(Rml::Element* Element);
+
+	void HandleDocumentHidden();
+
+	bool bRemoveWhenDocumentHidden = false;
 
 	UPROPERTY()
 	TArray<FFolioViewModelBinding> Bindings;

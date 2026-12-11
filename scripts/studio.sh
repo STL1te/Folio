@@ -50,6 +50,8 @@ sync_version() {
 install_dependencies() {
 	# Reinstalled when the lockfile has moved on from what is installed, which is what a pull does.
 	if [[ ! -d "$studio/node_modules" || "$studio/package-lock.json" -nt "$studio/node_modules/.package-lock.json" ]]; then
+		# A running Studio holds its own files open, and an install that fails half-way leaves none of them.
+		[[ -z "${FOLIO_STUDIO_RUNNING:-}" ]] || folio_die "the dependencies have changed. Exit Folio Studio and run ./scripts/studio.sh"
 		echo "Installing dependencies..."
 		(cd "$studio" && npm ci --no-audit --no-fund) || folio_die "npm ci failed."
 	fi
@@ -175,14 +177,19 @@ run_tests() {
 	local scratch
 	scratch="$(mktemp -d)"
 	mkdir -p "$scratch/edit/UI/screens" "$scratch/shell/UI/screens" "$scratch/data" "$scratch/activity/UI/screens" "$scratch/sprites/UI/screens"
-	mkdir -p "$scratch/player/UI/screens" "$scratch/player/UI/mock" "$scratch/colour/UI/screens"
+	mkdir -p "$scratch/player/UI/screens" "$scratch/player/UI/mock" "$scratch/colour/UI/screens" "$scratch/images/UI/screens" "$scratch/images/UI/art"
+	mkdir -p "$scratch/machine/UI/screens" "$scratch/machine/UI/machines" "$scratch/timeline/UI/screens" "$scratch/export/UI/screens"
+	cp "$repo_root/rcss/recipes/main_menu.rml" "$scratch/export/UI/screens/test.rml"
+	cp "$repo_root/rcss/recipes/main_menu.rml" "$scratch/timeline/UI/screens/test.rml"
+	cp "$repo_root/rcss/recipes/main_menu.rml" "$scratch/machine/UI/screens/test.rml"
 	cp "$repo_root/rcss/recipes/skill_tree.rml" "$scratch/player/UI/screens/skill_tree.rml"
 	cp "$repo_root/UI/mock/skill_tree.json" "$scratch/player/UI/mock/skill_tree.json"
-	cp "$repo_root/rcss/recipes/main_menu.rml" "$scratch/edit/UI/screens/test.rml"
+	cp "$studio/test/fixtures/editing/menu.rml" "$scratch/edit/UI/screens/test.rml"
 	cp "$repo_root/rcss/recipes/main_menu.rml" "$scratch/shell/UI/screens/test.rml"
 	cp "$repo_root/rcss/recipes/main_menu.rml" "$scratch/activity/UI/screens/test.rml"
 	cp "$repo_root/rcss/recipes/main_menu.rml" "$scratch/sprites/UI/screens/test.rml"
 	cp "$repo_root/rcss/recipes/main_menu.rml" "$scratch/colour/UI/screens/test.rml"
+	cp "$repo_root/rcss/recipes/main_menu.rml" "$scratch/images/UI/screens/test.rml"
 	cp -r "$studio/test/fixtures/data/UI" "$scratch/data/UI"
 	mkdir -p "$scratch/intellisense"
 	cp -r "$studio/test/fixtures/data/UI" "$scratch/intellisense/UI"
@@ -209,6 +216,16 @@ run_tests() {
 	run_scripted player "$scratch/player" UI/screens/skill_tree.rml
 	echo "Colour picker"
 	run_scripted colour "$scratch/colour" UI/screens/test.rml
+	echo "Large images"
+	run_scripted images "$scratch/images" UI/screens/test.rml
+	echo "State machines"
+	run_scripted machine "$scratch/machine" UI/screens/test.rml
+	echo "Timeline"
+	run_scripted timeline "$scratch/timeline" UI/screens/test.rml
+	echo "Export animation"
+	run_scripted export "$scratch/export" UI/screens/test.rml
+	echo "Renderer crash"
+	run_scripted crash "$scratch/activity" UI/screens/test.rml
 
 	rm -rf "$scratch"
 	[[ $failed -eq 0 ]] || folio_die "scripted tests failed."

@@ -36,6 +36,15 @@ li { display: block; }
 text { display: block; }
 text span { display: inline; }
 
+/*
+ * Ruby: a reading (furigana, pinyin) above its base. A column from the bottom up puts the base,
+ * written first, on the line and the reading over it, centred on each other. A line holding ruby
+ * grows to fit the reading unless its line-height already leaves room.
+ */
+ruby { display: inline-flex; flex-direction: column-reverse; align-items: center; white-space: nowrap; }
+rb   { display: block; }
+rt   { display: block; font-size: 0.5em; line-height: 1.1; }
+
 em, i { font-style: italic; }
 strong, b { font-weight: bold; }
 
@@ -59,6 +68,9 @@ tabset, tabs, panels, panel { display: block; }
 tab { display: inline-block; }
 
 .is-disabled, :disabled { color: #7f7f7f; }
+
+/* An inline state machine's definition. Its text is read by the machine, never drawn. */
+machine { display: none; }
 
 /*
  * Scrollbars have no default size, and an auto width on one resolves to the full content
@@ -118,6 +130,7 @@ scrollbarhorizontal sliderarrowinc
 	{
 		transition: none;
 		animation: none;
+		exit-animation: none;
 	}
 }
 

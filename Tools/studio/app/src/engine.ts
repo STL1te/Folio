@@ -37,6 +37,8 @@ export interface Diagnostic {
 	file: string;
 	line: number;
 	message: string;
+	/** What the renderer reported alongside the message, by name, such as a file's path and size. */
+	data?: Record<string, unknown>;
 }
 
 export interface ActivityElement {
@@ -78,6 +80,27 @@ export interface ReaderNode {
 	disabled?: boolean;
 	checked?: boolean;
 	children: ReaderNode[];
+}
+
+/** One input of a running state machine, with the value it holds now. Triggers have none. */
+export interface MachineInput {
+	name: string;
+	type: 'bool' | 'number' | 'trigger' | 'enum';
+	value?: boolean | number | string;
+	options?: string[];
+}
+
+/** A state machine running in the document, as the renderer reports it. */
+export interface RunningMachine {
+	key: string;
+	/** The file it was read from, or the document for an inline `<machine>`, as the renderer names it. */
+	source: string;
+	state: string;
+	/** Every class it has put on: bare names on its element, `selector .name` on descendants. */
+	classes: string[];
+	inputs: MachineInput[];
+	/** The structural id of the element it runs on. */
+	element: string;
 }
 
 export interface Activity {
@@ -130,6 +153,9 @@ interface NativeEngine {
 	step(seconds: number): void;
 	bake(id: string, path: string, margin: number): boolean;
 	setTransparent(value: boolean): void;
+	machines(): string;
+	setMachineInput(key: string, input: string, value: string): boolean;
+	fireMachineTrigger(key: string, trigger: string): boolean;
 }
 
 interface EngineModule {
@@ -151,6 +177,14 @@ declare function createFolioEngine(options: Record<string, unknown>): Promise<En
 
 const KEY_EVENTS = new Set(['keydown', 'keypress', 'keyup']);
 
+/** What each renderer call answers once the renderer has crashed: the same as with no document open. */
+const AFTER_CRASH: Partial<Record<keyof NativeEngine, unknown>> = {
+	open: false, isOpen: false, setInlineProperty: false, screenshot: false, bake: false,
+	hitTest: '[]', diagnostics: '[]', checks: '[]',
+	tree: 'null', inspect: 'null', accessibilityTree: 'null', checkFlashing: 'null', activity: 'null',
+	machines: '[]', setMachineInput: false, fireMachineTrigger: false,
+};
+
 /**
  * The real Folio renderer, compiled to WebAssembly and drawing into one canvas.
  *
@@ -163,6 +197,9 @@ export class EngineClient {
 	private gated = new Map<EventListener, EventListener>();
 	readonly canvas = document.createElement('canvas');
 	readonly log: string[] = [];
+	/** The error that stopped the renderer, which stays stopped until the page is loaded again. */
+	crashed: string | null = null;
+	onCrash: (message: string) => void = () => {};
 	/** Whether the document, rather than the editor around it, should receive the keyboard. */
 	acceptsKeys: () => boolean = () => false;
 	/**
@@ -216,9 +253,30 @@ export class EngineClient {
 			printErr: (line: string) => this.record(line),
 			preRun: [(module: { ENV: Record<string, string> }) => { module.ENV.FOLIO_ROOT = '/folio'; }],
 		});
-		this.native = new this.module.Engine();
+		this.native = this.guarded(new this.module.Engine());
 		// The canvas element's own background is what shows behind the document.
 		this.native.setTransparent(true);
+	}
+
+	/**
+	 * Wraps the renderer so that a trap inside it is reported once and every call from then on answers
+	 * as if no document were open. A trap leaves the module's memory in no state to be called again.
+	 */
+	private guarded(native: NativeEngine): NativeEngine {
+		return new Proxy(native, {
+			get: (target, name: keyof NativeEngine) => (...args: unknown[]) => {
+				if (this.crashed === null) {
+					try {
+						return (target[name] as (...args: unknown[]) => unknown)(...args);
+					} catch (error) {
+						this.crashed = error instanceof Error ? error.message : String(error);
+						console.error(error);
+						this.onCrash(this.crashed);
+					}
+				}
+				return AFTER_CRASH[name];
+			},
+		});
 	}
 
 	private record(line: string) {
@@ -364,6 +422,19 @@ export class EngineClient {
 	/** When the document would next update in the game, and what about each element can make it. */
 	activity(): Activity | null {
 		return JSON.parse(this.native!.activity());
+	}
+
+	/** Every state machine in the document, with its state and inputs as they are now. */
+	machines(): RunningMachine[] {
+		return this.native ? JSON.parse(this.native.machines()) : [];
+	}
+
+	setMachineInput(key: string, input: string, value: string): boolean {
+		return !!this.native && this.native.setMachineInput(key, input, value);
+	}
+
+	fireMachineTrigger(key: string, trigger: string): boolean {
+		return !!this.native && this.native.fireMachineTrigger(key, trigger);
 	}
 
 	setInlineProperty(id: string, name: string, value: string): boolean {

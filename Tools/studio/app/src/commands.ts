@@ -8,7 +8,7 @@ import { commandForKey, commandInfo, comboOf, keysFor, toAccelerator } from './k
 import { formatActiveFile } from './lang/editor';
 import { monaco } from './monaco';
 import {
-	answerDialog, askBake, canvasScale, checkFlashing, checkForUpdatesNow, findNode, openFile, openProject, pickProject, quit, revertAll, saveAll, select, setEditing, setMode, setZoom, store, toggleTimeline, toggleUpdateCheck,
+	answerDialog, askBake, askExportAnimation, canvasScale, checkFlashing, checkForUpdatesNow, findNode, openFile, openProject, pickProject, quit, rebuildAndRestart, revertAll, saveAll, select, setEditing, setMode, setZoom, store, toggleTimeline, toggleUpdateCheck,
 } from './session';
 
 export const REPO_URL = 'https://github.com/Fogspire/Folio';
@@ -59,7 +59,7 @@ function selectNeighbour(step: 'child' | -1 | 1) {
 }
 
 /** The key a menu shows beside a command. */
-function accelerator(id: string): string | undefined {
+export function accelerator(id: string): string | undefined {
 	return toAccelerator(keysFor(id, store.get().settings.keys)[0]);
 }
 
@@ -171,7 +171,9 @@ export function runCommand(command: string, argument?: string) {
 		case 'format-document': return formatActiveFile();
 		case 'check-flashing': return checkFlashing();
 		case 'revert-all': return void revertAll();
+		case 'rebuild-restart': return void rebuildAndRestart();
 		case 'toggle-timeline': return toggleTimeline();
+		case 'export-animation': return askExportAnimation();
 		case 'create-shortcuts':
 			host.createShortcuts().then((made) => store.set({ status: typeof made === 'string' ? made : made.length ? 'Created ' + made.join(', ') : 'Nowhere to put a shortcut' }));
 			return;
@@ -261,7 +263,14 @@ export async function elementMenu(id: string) {
 	if (chosen) runCommand(chosen);
 }
 
+let menuStandIn: ((items: MenuItem[]) => Promise<string | null>) | null = null;
+
+/** For scripted tests: menus go to this instead of the native menu, which a test cannot click. Null restores it. */
+export function interceptMenus(standIn: ((items: MenuItem[]) => Promise<string | null>) | null) {
+	menuStandIn = standIn;
+}
+
 /** Shows a context menu and returns the id chosen. */
 export function popup(items: MenuItem[]): Promise<string | null> {
-	return host.contextMenu(items);
+	return menuStandIn ? menuStandIn(items) : host.contextMenu(items);
 }

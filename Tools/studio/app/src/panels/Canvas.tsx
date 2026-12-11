@@ -10,10 +10,11 @@ import {
 import { Inspection, Rect, TreeNode } from '../engine';
 import { basename, extension, stem } from '../paths';
 import { BACKGROUNDS } from '../settings';
+import { TimelineTracks } from './TimelineTracks';
 import { ColourPicker } from '../ColourPicker';
 import {
-	advanceTimeline, canvasScale, changedPlayerSettings, ColourVision, copyLibraryDocument, DEFAULT_PLAYER, discoverThemes, documentRootPath, engine, findNode,
-	isLibraryDocument, MIN_ZOOM, seekTimeline, select, setCulture, setEditing, setHover, setPlayer, setRenderScale, setTimelinePlaying, setViewport, setZoom, store,
+	advanceTimeline, askExportAnimation, canvasScale, clockWatchers, changedPlayerSettings, ColourVision, copyLibraryDocument, DEFAULT_PLAYER, discoverThemes, documentRootPath, engine, findNode,
+	isLibraryDocument, MIN_ZOOM, restart, seekTimeline, select, setCulture, setEditing, setHover, setPlayer, setRenderScale, setTimelinePlaying, setViewport, setZoom, store,
 	toggleTimeline, updateSettings,
 } from '../session';
 
@@ -786,6 +787,25 @@ function Overlay({ scale }: { scale: number }) {
 	);
 }
 
+/** Shown once the renderer has crashed, in place of the document it can no longer draw. */
+function CrashBanner() {
+	const crash = store.use((state) => state.engineCrash);
+	const unsaved = store.use((state) => Object.keys(state.dirty).length > 0);
+	if (!crash) return null;
+
+	return (
+		<div className="library-banner crash-banner" role="alert">
+			<span>
+				<b>The renderer crashed{crash.document ? ' on ' + basename(crash.document) : ''}.</b> Nothing draws until Studio restarts.
+				<span className="crash-detail"> {crash.message}</span>
+			</span>
+			<span className="spacer" />
+			<button className="button" onClick={() => navigator.clipboard.writeText([crash.message, ...engine.log.slice(-40)].join(String.fromCharCode(10)))} title="The error and the renderer's last output, for a bug report">Copy Details</button>
+			<button className="button primary" onClick={restart}>{unsaved ? 'Save All and Restart' : 'Restart'}</button>
+		</div>
+	);
+}
+
 /** Shown over a document Folio ships, which is a preview until it is copied into the project. */
 function LibraryBanner({ path }: { path: string }) {
 	const [name, setName] = useState('');
@@ -812,8 +832,12 @@ function TimelineBar() {
 	if (!timeline) return null;
 
 	return (
+		<>
 		<div className="toolbar timeline">
-			<button className="button" title="Back to the first frame" onClick={() => { seekTimeline(0); setTimelinePlaying(true); }}>Restart</button>
+			<span className="row">
+				<button className="button" title="Back to the first frame" onClick={() => { seekTimeline(0); setTimelinePlaying(true); }}>Restart</button>
+				<button className="button" title="Write the timeline out as a video, a GIF or numbered PNGs" onClick={askExportAnimation}>Export…</button>
+			</span>
 			<button className="button" onClick={() => setTimelinePlaying(!timeline.playing)}>{timeline.playing ? 'Pause' : 'Play'}</button>
 			<input
 				className="timeline-scrub"
@@ -833,16 +857,18 @@ function TimelineBar() {
 				<input
 					type="number"
 					min={0.1}
-					max={30}
+					max={120}
 					step={0.5}
 					value={duration}
 					onChange={(event) => {
 						const value = Number(event.target.value);
-						if (value >= 0.1 && value <= 30) updateSettings({ timelineDuration: value });
+						if (value >= 0.1 && value <= 120) updateSettings({ timelineDuration: value });
 					}}
 				/>
 			</label>
 		</div>
+		<TimelineTracks />
+		</>
 	);
 }
 
@@ -855,6 +881,7 @@ export function CanvasPanel(props: IDockviewPanelProps) {
 	const documentOpen = store.use((state) => state.documentOpen);
 	const background = store.use((state) => state.settings.canvasBackground);
 	const engineReady = store.use((state) => state.engineReady);
+	const crashed = store.use((state) => state.engineCrash !== null);
 	const renderScale = store.use((state) => state.renderScale);
 	const openFiles = store.use((state) => state.openFiles);
 	const vision = store.use((state) => state.player.vision);
@@ -890,7 +917,8 @@ export function CanvasPanel(props: IDockviewPanelProps) {
 			handle = requestAnimationFrame(tick);
 			const elapsed = last ? (time - last) / 1000 : 0;
 			last = time;
-			if (!engine.isOpen || document.visibilityState !== 'visible' || !props.api.isVisible) return;
+			if (!engine.isOpen || document.visibilityState !== 'visible') return;
+			if (!props.api.isVisible && clockWatchers.value === 0) return;
 			// The timeline owns the clock while it is open, and draws only when it moves.
 			if (store.get().timeline) advanceTimeline(elapsed);
 			else engine.frame(time / 1000);
@@ -978,6 +1006,7 @@ export function CanvasPanel(props: IDockviewPanelProps) {
 			<VisionFilters />
 			<Toolbar scale={scale} />
 			<TimelineBar />
+			<CrashBanner />
 			{documentPath && isLibraryDocument(documentPath) && <LibraryBanner path={documentPath} />}
 			<div className={'canvas-viewport' + (panning ? ' panning' : '')} ref={viewport} onMouseDownCapture={startPan} onAuxClick={(event) => event.preventDefault()}>
 				<div className={'canvas-stage' + (background === 'none' ? ' checker' : '')} ref={stage} style={{ background: background === 'none' ? undefined : background, width: width * scale, height: height * scale, transform: pan.x || pan.y ? `translate(${pan.x}px, ${pan.y}px)` : undefined, visibility: documentOpen ? 'visible' : 'hidden' }}>
@@ -996,7 +1025,8 @@ export function CanvasPanel(props: IDockviewPanelProps) {
 				</div>
 				{!documentOpen && (
 					<div className="canvas-empty">
-						{!engineReady ? 'Starting the renderer…'
+						{crashed ? 'The renderer has stopped.'
+							: !engineReady ? 'Starting the renderer…'
 							: !documentPath ? 'Choose a document from Files, or start from one in Library.'
 							: 'This document did not load. Problems has the reason.'}
 					</div>

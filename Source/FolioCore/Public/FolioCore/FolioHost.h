@@ -3,6 +3,7 @@
 #include "FolioCore/FolioCoreAPI.h"
 
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,10 @@ namespace Folio
 
 		virtual void LogError(const std::string& Message) = 0;
 		virtual void LogWarning(const std::string& Message) = 0;
+
+		/// Runs Body for every index from 0 to Count - 1, spread over threads, and returns when all have. The default
+		/// uses std::thread; a host with a task system of its own should use that instead.
+		FOLIOCORE_API virtual void ParallelFor(int Count, const std::function<void(int)>& Body);
 	};
 
 	/// Installed once, before anything is loaded. Without a host, faces cannot be read from disk
@@ -41,6 +46,33 @@ namespace Folio
 	/// the case for anything that runs during construction.
 	FOLIOCORE_API void LogError(const std::string& Message);
 	FOLIOCORE_API void LogWarning(const std::string& Message);
+
+	/// Where a path under Folio's own /folio/ mount lives, relative to the plugin root: "/folio/folio.rcss"
+	/// is "rcss/folio.rcss" and "/folio/examples/x.rml" is "examples/x.rml". Empty for any other path.
+	///
+	/// A host's file interface checks this before its content root, or a game with a UI/folio directory
+	/// would shadow the base stylesheet. The leading slash is optional: RmlUi joins a root-absolute
+	/// reference against a relative document path, and the slash does not survive that.
+	inline std::string MapFolioMount(std::string Path)
+	{
+		for (char& Character : Path)
+		{
+			if (Character == '\\')
+			{
+				Character = '/';
+			}
+		}
+
+		const std::size_t Start = Path.rfind("/folio/", 0) == 0 ? 7 : (Path.rfind("folio/", 0) == 0 ? 6 : std::string::npos);
+		if (Start == std::string::npos)
+		{
+			return {};
+		}
+
+		// Examples live outside rcss/ because rcss/ is what a packaged build stages.
+		const std::string Rest = Path.substr(Start);
+		return Rest.rfind("examples/", 0) == 0 ? Rest : "rcss/" + Rest;
+	}
 
 	/// printf into a string, for building the messages above.
 	template <typename... TArgs>

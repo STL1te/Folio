@@ -5,12 +5,14 @@
 
 #include "FolioCore/FolioDecorators.h"
 #include "FolioCore/FolioFlipbook.h"
+#include "FolioWebElement.h"
 #include "FolioCore/FolioLineGraph.h"
 #include "FolioCore/FolioPath.h"
 #include "FolioCore/FolioScale.h"
 #include "FolioCore/FolioFilters.h"
 #include "FolioCore/FolioFontEffects.h"
 #include "FolioCore/FolioFontEngine.h"
+#include "FolioCore/FolioRegistration.h"
 #include "FolioTerms.h"
 #include "FolioCore/FolioTerms.h"
 #include "FolioCore/FolioTextElement.h"
@@ -18,6 +20,7 @@
 #include "FolioCoreHost.h"
 #include "FolioFontCache.h"
 #include "FolioHotReload.h"
+#include "FolioAsyncUpdate.h"
 #include "FolioInputPreprocessor.h"
 #include "FolioWorldPass.h"
 #include "FolioNavigation.h"
@@ -29,6 +32,9 @@
 #include "ShaderCore.h"
 #include "Misc/Paths.h"
 #include "HAL/FileManager.h"
+#include "HAL/IConsoleManager.h"
+
+#include <RmlUi/Core/Element.h>
 
 DEFINE_LOG_CATEGORY(LogFolio);
 
@@ -92,6 +98,11 @@ void FFolioModule::StartupModule()
 			TEXT("FreeType would not start, so no font face can load and no text will render"));
 	}
 
+	if (const IConsoleVariable* HintBelow = IConsoleManager::Get().FindConsoleVariable(TEXT("folio.Font.HintBelow")))
+	{
+		FontEngine->SetHintingThreshold(HintBelow->GetFloat());
+	}
+
 	FontCacheDir = FPaths::ProjectSavedDir() / TEXT("Folio") / TEXT("Fields");
 	FontCache = MakeUnique<FFolioFontCache>(FontCacheDir);
 	FontEngine->SetCacheStore(FontCache.Get());
@@ -107,28 +118,29 @@ void FFolioModule::StartupModule()
 		return;
 	}
 
-	// After Initialise, because registering over a name replaces an instancer the factory only
-	// creates during it. Markup is unchanged; the effects stop being baked into glyph textures and
-	// start being resolved from the field.
-	Folio::RegisterFolioFontEffects();
-	Folio::RegisterFolioFilters();
-	Folio::RegisterFolioDecorators();
-	Folio::RegisterFolioLineGraph();
-	Folio::RegisterFolioPath();
-	Folio::RegisterFolioScale();
-	Folio::RegisterFolioFlipbook();
-	Folio::Text::RegisterFolioText();
+	Folio::RegisterCore();
+	FFolioWebElement::Register();
 
 	// Folio owns no sound assets, so a revealed character is reported and nothing is played. The
 	// callback is a plain function pointer, which is what keeps the element free of Unreal.
+	// A reveal advances during the document's update, which can be on the worker.
 	Folio::Text::SetSoundCallback([](Rml::Element*, const Rml::String& Sound, int)
 	{
-		FFolioModule::Get().OnTextRevealSound().Broadcast(Folio::ToFString(Sound));
+		Folio::Async::RunOnGameThread([Name = Folio::ToFString(Sound)]
+		{
+			FFolioModule::Get().OnTextRevealSound().Broadcast(Name);
+		});
 	});
 
 	Folio::Text::SetCompleteCallback([](Rml::Element* Element)
 	{
-		FFolioModule::Get().OnTextRevealed().Broadcast(Element);
+		Folio::Async::RunOnGameThread([Watched = Element->GetObserverPtr()]
+		{
+			if (Rml::Element* Alive = Watched.get())
+			{
+				FFolioModule::Get().OnTextRevealed().Broadcast(Alive);
+			}
+		});
 	});
 
 	RegisterFonts();
@@ -136,6 +148,7 @@ void FFolioModule::StartupModule()
 
 	// Ahead of CommonUI's, so a focused document actually receives the gamepad.
 	FFolioInputPreprocessor::Register();
+	Folio::Async::Startup();
 
 #if WITH_EDITOR
 	// Deferred: this module loads at PostConfigInit and DirectoryWatcher is not reliably loadable
@@ -149,6 +162,10 @@ void FFolioModule::StartupModule()
 	FCoreDelegates::GetOnPostEngineInit().AddLambda([this]
 	{
 		WorldPass = FSceneViewExtensions::NewExtension<FFolioWorldPass>();
+
+		// Again, for a start where Slate was not up yet when the module loaded, which is a game build.
+		FFolioInputPreprocessor::Register();
+		Folio::Async::Startup();
 
 #if WITH_EDITOR
 		HotReload->Start();
@@ -172,7 +189,10 @@ void FFolioModule::ShutdownModule()
 	HotReload.Reset();
 #endif
 
+	Folio::Async::Shutdown();
 	FFolioInputPreprocessor::Unregister();
+
+	FFolioWebElement::CloseAll();
 
 	// Anything holding a context drops it while RmlUi is still alive to be told about it.
 	PreShutdownDelegate.Broadcast();
@@ -193,15 +213,9 @@ void FFolioModule::ShutdownModule()
 	// RmlUi holds raw pointers to the instancers, so they only go once it has shut down.
 	Folio::Text::SetSoundCallback(nullptr);
 	Folio::Text::SetCompleteCallback(nullptr);
-	Folio::Text::ReleaseFolioText();
 	Folio::FTermTables::Get().Clear();
-	Folio::ReleaseFolioFontEffects();
-	Folio::ReleaseFolioDecorators();
-	Folio::ReleaseFolioLineGraph();
-	Folio::ReleaseFolioPath();
-	Folio::ReleaseFolioScale();
-	Folio::ReleaseFolioFlipbook();
-	Folio::ReleaseFolioFilters();
+	Folio::ReleaseCore();
+	FFolioWebElement::ReleaseInstancer();
 
 	// The font engine's atlases release their pages into the render interface, so it goes first.
 	FontEngine.Reset();
