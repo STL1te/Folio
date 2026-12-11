@@ -217,7 +217,7 @@ namespace Folio::Loc
 				*Key, bHasEntry ? TEXT("[loc]") : TEXT("[source]"), *Shown);
 		}
 
-		UE_LOG(LogFolio, Display, TEXT("  %d keyed string(s), %d with a translation"),
+		UE_LOG(LogFolio, Display, TEXT("  %zu keyed string(s), %d with a translation"),
 			Tagged.size(), Translated);
 	}
 }

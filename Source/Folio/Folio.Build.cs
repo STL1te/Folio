@@ -69,10 +69,10 @@ public class Folio : ModuleRules
 		// UBT does not put on a dependent module's include path, so the path is added by hand.
 		PrivateIncludePaths.Add(Path.Combine(EngineDirectory, "Source", "Runtime", "Renderer", "Internal"));
 
-		// FMobilePostProcessingInputs, which the mobile renderer hands to its own
-		// PrePostProcessPassMobile_RenderThread hook, is declared only here. The deferred twin is
-		// in Internal; this one was never promoted.
+#if !UE_5_9_OR_LATER
+		// UE 5.8 declares FMobilePostProcessingInputs in a private renderer header.
 		PrivateIncludePaths.Add(Path.Combine(EngineDirectory, "Source", "Runtime", "Renderer", "Private"));
+#endif
 
 		// Hot reload only. DirectoryWatcher is a Developer module and does not exist in a game
 		// build, which is what the -uidev loose-file override covers instead.

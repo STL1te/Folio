@@ -7,9 +7,11 @@
 
 #include "Engine/World.h"
 #include "PostProcess/PostProcessInputs.h"
-// FMobilePostProcessingInputs is declared nowhere else. Renderer/Internal carries the deferred
-// twin; the mobile one stayed private.
+#if __has_include("PostProcess/MobilePostProcessInputs.h")
+#include "PostProcess/MobilePostProcessInputs.h"
+#else
 #include "PostProcess/PostProcessing.h"
+#endif
 #include "PostProcess/PostProcessMaterialInputs.h"
 #include "RenderGraphUtils.h"
 #include "SceneInterface.h"
