@@ -14,6 +14,11 @@
 
 *.cmd   text eol=crlf
 
+# RmlUiLibrary.Build.cs checks the libraries against a SHA-256 of each patch's bytes (RMLUI_PATCHES): a patch
+# checked out with CRLF on one machine and LF on another reads as a different patch, and Unreal will not build
+# until the libraries are rebuilt. Patches are taken byte for byte as committed.
+*.patch -text
+
 *.png   binary
 *.ttf   binary
 *.otf   binary

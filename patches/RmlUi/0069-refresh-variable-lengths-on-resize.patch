@@ -1,0 +1,31 @@
+From: Folio
+Subject: [PATCH] Refresh lengths from custom properties on viewport changes
+
+    A declaration containing var() is stored as UNRESOLVED. Dirty it when
+    the viewport or dp ratio changes so its resolved lengths are computed
+    with the new dimensions or ratio.
+
+diff --git a/Source/Core/Element.cpp b/Source/Core/Element.cpp
+--- a/Source/Core/Element.cpp
++++ b/Source/Core/Element.cpp
+@@ -3530,7 +3530,7 @@
+ void Element::OnDpRatioChangeRecursive()
+ {
+ 	meta->effects.DirtyEffects();
+-	GetStyle()->DirtyPropertiesWithUnits(Unit::DP_SCALABLE_LENGTH);
++	GetStyle()->DirtyPropertiesWithUnits(Unit::DP_SCALABLE_LENGTH | Unit::UNRESOLVED);
+ 
+ 	OnDpRatioChange();
+ 
+diff --git a/Source/Core/ElementDocument.cpp b/Source/Core/ElementDocument.cpp
+--- a/Source/Core/ElementDocument.cpp
++++ b/Source/Core/ElementDocument.cpp
+@@ -654,7 +654,7 @@
+ 
+ void ElementDocument::DirtyVwAndVhProperties()
+ {
+-	GetStyle()->DirtyPropertiesWithUnitsRecursive(Unit::VW | Unit::VH);
++	GetStyle()->DirtyPropertiesWithUnitsRecursive(Unit::VW | Unit::VH | Unit::UNRESOLVED);
+ }
+ 
+ void ElementDocument::OnPropertyChange(const PropertyIdSet& changed_properties)
