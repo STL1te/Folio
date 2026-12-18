@@ -396,19 +396,25 @@ void FolioLevelActions::CheckStagedDirectories()
 		return;
 	}
 
-	FString Wanted = UiRoot;
-	FPaths::NormalizeDirectoryName(Wanted);
-
+	TArray<FString> Roots;
 	for (const FDirectoryPath& Staged : Packaging->DirectoriesToAlwaysStageAsUFS)
 	{
 		FString Root = FPaths::ConvertRelativePathToFull(FPaths::ProjectContentDir() / Staged.Path);
 		FPaths::NormalizeDirectoryName(Root);
+		Roots.Add(Root / TEXT(""));
+	}
 
-		// The tree itself or anything above it, since staging a parent takes the children with it.
-		if (Wanted.StartsWith(Root, ESearchCase::IgnoreCase))
-		{
-			return;
-		}
+	// A document is staged when the tree, a folder of it, or anything above it is: staging a parent takes the
+	// children with it, and a project may stage the tree's folders one by one to leave its mock data out.
+	Documents.RemoveAll([&Roots](const FString& Document)
+	{
+		FString Full = FPaths::ConvertRelativePathToFull(Document);
+		FPaths::NormalizeFilename(Full);
+		return Roots.ContainsByPredicate([&Full](const FString& Root) { return Full.StartsWith(Root, ESearchCase::IgnoreCase); });
+	});
+	if (Documents.IsEmpty())
+	{
+		return;
 	}
 
 	// The relative form, because that is what has to be typed into the setting: entries are resolved
